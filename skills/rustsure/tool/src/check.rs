@@ -1,0 +1,587 @@
+//! Runs the gate: format, lints, shortcut audit, tests. Prints a digest short
+//! enough for an agent to read in full.
+
+use crate::audit::{self, Level};
+use crate::git::{self, Diff};
+use crate::json::Json;
+use std::collections::BTreeSet;
+use std::io::{BufRead, BufReader, Read};
+use std::path::Path;
+use std::process::{Child, Command, ExitCode, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+pub struct Options {
+    pub base: Option<String>,
+    pub fast: bool,
+    pub allow_no_tests: bool,
+    pub allow_fewer_tests: bool,
+    pub timeout: Duration,
+    /// Passed to cargo as they are, for example `--all-features`.
+    pub cargo_args: Vec<String>,
+}
+
+const MAX_GROUPS: usize = 6;
+const MAX_RENDERED_LINES: usize = 24;
+const MAX_FAILED_TESTS: usize = 5;
+const MAX_WARNINGS: usize = 15;
+
+/// Lints that catch what agents get wrong and default clippy lets through. They
+/// are reported on changed lines only, so old code stays quiet.
+const EXTRA_LINTS: &[&str] = &[
+    "clippy::await_holding_lock",
+    "clippy::await_holding_refcell_ref",
+    "clippy::cast_possible_truncation",
+    "clippy::cast_possible_wrap",
+    "clippy::cast_sign_loss",
+    "clippy::dbg_macro",
+    "clippy::let_underscore_future",
+    "clippy::rc_mutex",
+];
+
+/// What to think about first, by compiler error code.
+const HINTS: &[(&[&str], &str)] = &[
+    (&["E0382", "E0505", "E0507"], "Two places want to own one value. Decide which one keeps it; the other borrows. Clone only if both truly need their own copy."),
+    (&["E0499", "E0502", "E0506"], "Two borrows overlap. End the first one earlier (copy out the small value you need), or split the struct so each borrow takes its own field."),
+    (&["E0515", "E0597", "E0716"], "A reference outlives its owner. Return the owned value, or let the caller own the data. A lifetime annotation cannot make data live longer."),
+    (&["E0106", "E0621", "E0623", "E0700"], "If a struct needs a lifetime only to hold a string or a list, let it own the data (String, Vec)."),
+    (&["E0373"], "The closure or task may outlive this function. Use `move`, and clone an Arc before it for shared data."),
+    (&["E0277"], "A trait bound is missing. If it says `cannot be sent between threads`, find the Rc, RefCell or lock guard that is alive across an `.await` and end it before the await."),
+    (&["E0432", "E0433", "E0425", "E0599", "E0061", "E0407", "E0560"], "Do not guess the name. Run `rustsure api <crate> <name>` to see what this version has. For a missing method, also check that its trait is imported and that the cargo feature is on."),
+    (&["E0308"], "Read `expected` and `found`. Fix the side that is wrong; do not add `as`, `.into()` or `.clone()` until it compiles."),
+    (&["E0038"], "The trait cannot be used as `dyn`. Use a generic parameter, or an enum if the set of types is closed."),
+];
+
+#[derive(Debug)]
+struct Diagnostic {
+    is_error: bool,
+    code: String,
+    message: String,
+    file: String,
+    line: usize,
+    end: usize,
+    rendered: String,
+}
+
+pub fn run(root: &Path, options: &Options) -> Result<ExitCode, String> {
+    let diff = git::diff(root, options.base.as_deref())?;
+    println!(
+        "rustsure {} | {} | {} changed file(s) compared with {}",
+        env!("CARGO_PKG_VERSION"),
+        rustc_version(root),
+        diff.changes.len(),
+        diff.base
+    );
+    if diff.changes.is_empty() {
+        println!("note: nothing changed. To judge committed work, pass --base <branch>.");
+    }
+
+    let mut failed = false;
+    if !options.fast {
+        failed |= !format_stage(root)?;
+    }
+    let compiles = match lint_stage(root, options, &diff)? {
+        Lint::Clean => true,
+        Lint::Warnings => {
+            failed = true;
+            true
+        }
+        Lint::Broken => {
+            failed = true;
+            false
+        }
+    };
+    failed |= !audit_stage(root, options, &diff);
+
+    if !compiles {
+        println!("  skip  test    it does not compile yet");
+        return Ok(verdict(Verdict::Fail));
+    }
+    if options.fast {
+        println!("  skip  test    --fast");
+        return Ok(verdict(if failed {
+            Verdict::Fail
+        } else {
+            Verdict::Incomplete
+        }));
+    }
+    let tests = test_stage(root, options)?;
+    Ok(verdict(match tests {
+        _ if failed => Verdict::Fail,
+        Tests::Failed => Verdict::Fail,
+        Tests::NoneRan if !options.allow_no_tests => Verdict::Unproven,
+        _ => Verdict::Pass,
+    }))
+}
+
+enum Verdict {
+    Pass,
+    Fail,
+    Unproven,
+    Incomplete,
+}
+
+fn verdict(v: Verdict) -> ExitCode {
+    let (text, code) = match v {
+        Verdict::Pass => ("PASS", 0),
+        Verdict::Fail => ("FAIL", 1),
+        Verdict::Unproven => (
+            "UNPROVEN  it compiles, but no test ran. Write a test for the behaviour you were asked for (--allow-no-tests accepts this).",
+            2,
+        ),
+        Verdict::Incomplete => ("INCOMPLETE  nothing wrong so far; run without --fast before you say it is done", 0),
+    };
+    println!("verdict: {text}");
+    ExitCode::from(code)
+}
+
+fn rustc_version(root: &Path) -> String {
+    Command::new("rustc")
+        .arg("--version")
+        .current_dir(root)
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "rustc not found".into())
+}
+
+fn format_stage(root: &Path) -> Result<bool, String> {
+    let out = Command::new("cargo")
+        .args(["fmt", "--all", "--check", "--", "-l"])
+        .current_dir(root)
+        .output()
+        .map_err(|e| format!("could not run cargo fmt: {e}"))?;
+    if out.status.success() {
+        println!("  ok    fmt");
+        return Ok(true);
+    }
+    let err = String::from_utf8_lossy(&out.stderr);
+    if err.contains("is not installed") {
+        println!("  skip  fmt     rustfmt is not installed (rustup component add rustfmt)");
+        return Ok(true);
+    }
+    println!("  FAIL  fmt     run `cargo fmt --all`");
+    // A file that does not parse shows up again in the lint stage, in full.
+    Ok(false)
+}
+
+enum Lint {
+    Clean,
+    Warnings,
+    Broken,
+}
+
+fn lint_stage(root: &Path, options: &Options, diff: &Diff) -> Result<Lint, String> {
+    let has_clippy = Command::new("cargo")
+        .args(["clippy", "--version"])
+        .current_dir(root)
+        .output()
+        .is_ok_and(|o| o.status.success());
+    let mut command = Command::new("cargo");
+    command
+        .arg(if has_clippy { "clippy" } else { "check" })
+        .args(["--workspace", "--all-targets", "--message-format=json"])
+        .args(&options.cargo_args)
+        .current_dir(root);
+    if has_clippy {
+        command.arg("--");
+        for lint in EXTRA_LINTS {
+            command.args(["-W", lint]);
+        }
+    }
+    let out = command
+        .output()
+        .map_err(|e| format!("could not run cargo: {e}"))?;
+    let all = diagnostics(&String::from_utf8_lossy(&out.stdout));
+    let (errors, warnings): (Vec<_>, Vec<_>) = all.into_iter().partition(|d| d.is_error);
+
+    if !errors.is_empty() {
+        println!("  FAIL  lint    {} error(s)", errors.len());
+        print_errors(&errors);
+        return Ok(Lint::Broken);
+    }
+    if !out.status.success() {
+        // Not a code error: a broken manifest, a missing dependency, a failed build script.
+        println!("  FAIL  build   cargo stopped before compiling this project");
+        print_tail(&String::from_utf8_lossy(&out.stderr), 20);
+        return Ok(Lint::Broken);
+    }
+
+    let (new, old): (Vec<_>, Vec<_>) = warnings.into_iter().partition(|w| is_new(diff, w));
+    let ignored = if old.is_empty() {
+        String::new()
+    } else {
+        format!(" ({} on lines you did not touch, ignored)", old.len())
+    };
+    let tool = if has_clippy {
+        ""
+    } else {
+        " (clippy is not installed: rustup component add clippy)"
+    };
+    if new.is_empty() {
+        println!("  ok    lint    0 new warnings{ignored}{tool}");
+        return Ok(Lint::Clean);
+    }
+    println!(
+        "  FAIL  lint    {} new warning(s){ignored}{tool}",
+        new.len()
+    );
+    for w in new.iter().take(MAX_WARNINGS) {
+        println!("        {}:{}  {}  {}", w.file, w.line, w.code, w.message);
+    }
+    if new.len() > MAX_WARNINGS {
+        println!("        ... {} more", new.len() - MAX_WARNINGS);
+    }
+    Ok(Lint::Warnings)
+}
+
+fn is_new(diff: &Diff, w: &Diagnostic) -> bool {
+    diff.changes.iter().any(|c| {
+        c.path.to_string_lossy().replace('\\', "/") == w.file
+            && (w.line..=w.end).any(|line| c.touches(line))
+    })
+}
+
+fn diagnostics(stdout: &str) -> Vec<Diagnostic> {
+    let mut seen = BTreeSet::new();
+    let mut found = Vec::new();
+    for message in stdout.lines().filter_map(Json::parse) {
+        if message.get("reason").str() != "compiler-message" {
+            continue;
+        }
+        let m = message.get("message");
+        let level = m.get("level").str();
+        if level != "warning" && !level.starts_with("error") {
+            continue;
+        }
+        let span = m
+            .get("spans")
+            .list()
+            .iter()
+            .find(|s| s.get("is_primary").is_true());
+        // "aborting due to 2 previous errors" and "3 warnings emitted" have no place.
+        let Some(span) = span else { continue };
+        let d = Diagnostic {
+            is_error: level != "warning",
+            code: m.get("code").get("code").str().to_string(),
+            message: m.get("message").str().lines().next().unwrap_or("").into(),
+            file: span.get("file_name").str().replace('\\', "/"),
+            line: span.get("line_start").line(),
+            end: span.get("line_end").line(),
+            rendered: m.get("rendered").str().into(),
+        };
+        // The library is compiled twice, once as itself and once for its tests.
+        if seen.insert((d.file.clone(), d.line, d.code.clone(), d.message.clone())) {
+            found.push(d);
+        }
+    }
+    found
+}
+
+/// One full example per error code, the rest as places. Thirty copies of one
+/// mistake teach nothing and push the useful part out of view.
+fn print_errors(errors: &[Diagnostic]) {
+    let mut codes: Vec<&str> = Vec::new();
+    for e in errors {
+        if !codes.contains(&e.code.as_str()) {
+            codes.push(&e.code);
+        }
+    }
+    for code in codes.iter().take(MAX_GROUPS) {
+        let group: Vec<&Diagnostic> = errors.iter().filter(|e| e.code == *code).collect();
+        println!();
+        let rendered: Vec<&str> = group[0].rendered.trim_end().lines().collect();
+        for line in rendered.iter().take(MAX_RENDERED_LINES) {
+            println!("    {line}");
+        }
+        if rendered.len() > MAX_RENDERED_LINES {
+            println!("    ... (cut)");
+        }
+        if group.len() > 1 {
+            let places: Vec<String> = group[1..]
+                .iter()
+                .take(8)
+                .map(|e| format!("{}:{}", e.file, e.line))
+                .collect();
+            println!("    also {} more: {}", group.len() - 1, places.join(", "));
+        }
+        if let Some((_, hint)) = HINTS.iter().find(|(codes, _)| codes.contains(code)) {
+            println!("    think: {hint}");
+        }
+    }
+    if codes.len() > MAX_GROUPS {
+        println!(
+            "\n    ... {} other kinds of error; fix these first",
+            codes.len() - MAX_GROUPS
+        );
+    }
+    println!();
+}
+
+fn audit_stage(root: &Path, options: &Options, diff: &Diff) -> bool {
+    let mut findings = audit::run(root, diff);
+    if options.allow_fewer_tests {
+        findings.retain(|f| f.rule != "weaker-tests");
+    }
+    print_audit(&findings)
+}
+
+/// Prints the findings; true when none of them blocks.
+pub fn print_audit(findings: &[audit::Finding]) -> bool {
+    let blocking = findings.iter().filter(|f| f.level == Level::Block).count();
+    let notes = findings.len() - blocking;
+    let status = if blocking == 0 { "ok  " } else { "FAIL" };
+    println!("  {status}  audit   {blocking} shortcut(s), {notes} note(s)");
+    let mut explained = BTreeSet::new();
+    for f in findings {
+        let place = if f.line == 0 {
+            f.path.clone()
+        } else {
+            format!("{}:{}", f.path, f.line)
+        };
+        let mark = if f.level == Level::Block {
+            ""
+        } else {
+            "note: "
+        };
+        // The reason is worth reading once.
+        if explained.insert((f.rule, f.why.clone())) {
+            println!("        {place}  {mark}{}  {}", f.rule, f.why);
+        } else {
+            println!("        {place}  {mark}{}", f.rule);
+        }
+    }
+    if blocking > 0 {
+        println!("        To keep one on purpose, write `// rustsure: ok <reason>` on that line.");
+    }
+    blocking == 0
+}
+
+enum Tests {
+    Passed,
+    Failed,
+    NoneRan,
+}
+
+fn test_stage(root: &Path, options: &Options) -> Result<Tests, String> {
+    let mut command = Command::new("cargo");
+    command
+        .args(["test", "--workspace", "--no-fail-fast"])
+        .args(&options.cargo_args)
+        .current_dir(root);
+    let Some((ok, text)) = run_with_timeout(command, options.timeout)? else {
+        println!(
+            "  FAIL  test    still running after {} s, so it was stopped. Look for a deadlock (a lock held across `.await`, a channel whose sender is never dropped) or a loop without an exit.",
+            options.timeout.as_secs()
+        );
+        return Ok(Tests::Failed);
+    };
+
+    let (passed, failures, ignored) = count_results(&text);
+    let skipped = if ignored > 0 {
+        format!(", {ignored} ignored")
+    } else {
+        String::new()
+    };
+    if ok {
+        if passed == 0 {
+            println!("  none  test    0 tests ran{skipped}");
+            return Ok(Tests::NoneRan);
+        }
+        println!("  ok    test    {passed} passed{skipped}");
+        return Ok(Tests::Passed);
+    }
+    println!("  FAIL  test    {passed} passed, {failures} failed{skipped}");
+    let details = failure_details(&text);
+    if details.is_empty() {
+        // A crash (stack overflow, abort, segfault) leaves no summary behind.
+        print_tail(&text, 20);
+    }
+    for block in details.iter().take(MAX_FAILED_TESTS) {
+        println!();
+        for line in block {
+            println!("    {line}");
+        }
+    }
+    if details.len() > MAX_FAILED_TESTS {
+        println!(
+            "\n    ... {} more failed tests",
+            details.len() - MAX_FAILED_TESTS
+        );
+    }
+    println!();
+    Ok(Tests::Failed)
+}
+
+fn count_results(text: &str) -> (usize, usize, usize) {
+    let mut totals = (0, 0, 0);
+    for line in text.lines().filter(|l| l.starts_with("test result:")) {
+        let number = |word: &str| {
+            line.split(['.', ';'])
+                .find_map(|part| part.trim().strip_suffix(word)?.trim().parse::<usize>().ok())
+                .unwrap_or(0)
+        };
+        totals.0 += number("passed");
+        totals.1 += number("failed");
+        totals.2 += number("ignored");
+    }
+    totals
+}
+
+/// The `---- name stdout ----` blocks, without backtraces.
+fn failure_details(text: &str) -> Vec<Vec<String>> {
+    let mut blocks: Vec<Vec<String>> = Vec::new();
+    let mut inside = false;
+    for line in text.lines() {
+        if line.starts_with("---- ") && line.ends_with(" ----") {
+            inside = true;
+            blocks.push(vec![line.to_string()]);
+        } else if line == "failures:"
+            || line.starts_with("test result:")
+            || line.starts_with("stack backtrace:")
+        {
+            inside = false;
+        } else if inside && !line.trim().is_empty() && !line.starts_with("note: run with") {
+            if let Some(block) = blocks.last_mut().filter(|b| b.len() < 14) {
+                block.push(line.to_string());
+            }
+        }
+    }
+    blocks
+}
+
+fn print_tail(text: &str, count: usize) {
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    for line in &lines[lines.len().saturating_sub(count)..] {
+        println!("    {line}");
+    }
+}
+
+/// Runs to the end and returns (success, output), or None when time ran out.
+fn run_with_timeout(
+    mut command: Command,
+    limit: Duration,
+) -> Result<Option<(bool, String)>, String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("could not run cargo test: {e}"))?;
+
+    let (send, receive) = mpsc::channel::<(bool, String)>();
+    if let Some(out) = child.stdout.take() {
+        forward(out, true, send.clone());
+    }
+    if let Some(err) = child.stderr.take() {
+        forward(err, false, send.clone());
+    }
+    drop(send);
+
+    // Test results go to stdout; keep stderr apart so its lines do not cut into them.
+    let (mut stdout, mut stderr) = (String::new(), String::new());
+    let start = Instant::now();
+    loop {
+        match receive.recv_timeout(limit.saturating_sub(start.elapsed())) {
+            Ok((true, line)) => stdout.push_str(&line),
+            Ok((false, line)) => stderr.push_str(&line),
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                kill_tree(&mut child);
+                return Ok(None);
+            }
+        }
+    }
+    let status = child.wait().map_err(|e| e.to_string())?;
+    Ok(Some((status.success(), stderr + &stdout)))
+}
+
+fn forward(
+    stream: impl Read + Send + 'static,
+    is_stdout: bool,
+    send: mpsc::Sender<(bool, String)>,
+) {
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(stream);
+        let mut line = Vec::new();
+        while matches!(reader.read_until(b'\n', &mut line), Ok(n) if n > 0) {
+            let text = String::from_utf8_lossy(&line).into_owned();
+            if send.send((is_stdout, text)).is_err() {
+                return;
+            }
+            line.clear();
+        }
+    });
+}
+
+/// `cargo test` starts the test binaries itself, so killing cargo is not enough.
+fn kill_tree(child: &mut Child) {
+    let id = child.id().to_string();
+    let result = if cfg!(windows) {
+        Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &id])
+            .output()
+    } else {
+        Command::new("kill")
+            .args(["-9", &format!("-{id}")])
+            .output()
+    };
+    if !result.is_ok_and(|o| o.status.success()) {
+        // rustsure: ok it may have exited by itself in the meantime
+        let _ = child.kill();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adds_up_every_test_binary() {
+        let text = "test result: ok. 3 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s\nx\ntest result: FAILED. 2 passed; 4 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.20s\n";
+        assert_eq!(count_results(text), (5, 4, 1));
+    }
+
+    #[test]
+    fn keeps_the_panic_and_drops_the_noise() {
+        let text = "failures:\n\n---- t::a stdout ----\n\nthread 't::a' panicked at src/lib.rs:3:5:\nassertion failed\nnote: run with `RUST_BACKTRACE=1`\n\n\nfailures:\n    t::a\n\ntest result: FAILED. 0 passed; 1 failed;\n";
+        let d = failure_details(text);
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].len(), 3);
+        assert_eq!(d[0][2], "assertion failed");
+    }
+
+    #[test]
+    fn reads_compiler_messages_once() {
+        let one = r#"{"reason":"compiler-message","message":{"level":"error","code":{"code":"E0382"},"message":"borrow of moved value","rendered":"error[E0382]","spans":[{"is_primary":true,"file_name":"src/a.rs","line_start":4,"line_end":4}]}}"#;
+        let noise = r#"{"reason":"compiler-message","message":{"level":"error","code":null,"message":"aborting","rendered":"","spans":[]}}"#;
+        let found = diagnostics(&format!("{one}\n{one}\n{noise}\nnot json\n"));
+        assert_eq!(found.len(), 1);
+        assert!(found[0].is_error);
+        assert_eq!((found[0].code.as_str(), found[0].line), ("E0382", 4));
+    }
+
+    #[test]
+    fn stops_a_command_that_hangs() {
+        let mut command = if cfg!(windows) {
+            let mut c = Command::new("ping");
+            c.args(["-n", "30", "127.0.0.1"]);
+            c
+        } else {
+            let mut c = Command::new("sleep");
+            c.arg("30");
+            c
+        };
+        command.env("LC_ALL", "C");
+        let start = Instant::now();
+        let result = run_with_timeout(command, Duration::from_millis(300)).unwrap();
+        assert!(result.is_none());
+        assert!(start.elapsed() < Duration::from_secs(10));
+    }
+}

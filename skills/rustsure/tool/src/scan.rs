@@ -1,0 +1,145 @@
+//! Tells an agent what kind of project this is and which guide to read.
+
+use crate::api;
+use crate::git;
+use crate::lex;
+use std::collections::BTreeSet;
+use std::path::Path;
+use std::process::Command;
+
+/// Dependency name (or start of a name) and the guide that covers it.
+const GUIDES: &[(&[&str], &str)] = &[
+    (
+        &[
+            "axum",
+            "actix-web",
+            "rocket",
+            "warp",
+            "tonic",
+            "hyper",
+            "sqlx",
+            "diesel",
+            "sea-orm",
+            "tower-http",
+        ],
+        "web-backend.md",
+    ),
+    (&["tokio", "smol", "async-std", "futures"], "async.md"),
+    (
+        &["clap", "argh", "lexopt", "ratatui", "indicatif"],
+        "cli.md",
+    ),
+    (
+        &[
+            "libc",
+            "windows-sys",
+            "bindgen",
+            "cc",
+            "cxx",
+            "embassy-",
+            "cortex-m",
+            "embedded-hal",
+            "pyo3",
+            "napi",
+        ],
+        "low-level.md",
+    ),
+];
+
+pub fn run(root: &Path) -> Result<(), String> {
+    let meta = api::metadata(root, &["--no-deps"])?;
+    let mut guides = BTreeSet::new();
+    println!("workspace {}", root.display());
+    for p in meta.get("packages").list() {
+        let msrv = p.get("rust_version").str();
+        println!(
+            "  {} {}  edition {}{}",
+            p.get("name").str(),
+            p.get("version").str(),
+            p.get("edition").str(),
+            if msrv.is_empty() {
+                String::new()
+            } else {
+                format!("  rust-version {msrv}")
+            }
+        );
+        let mut deps = Vec::new();
+        for d in p.get("dependencies").list() {
+            let name = d.get("name").str();
+            deps.push(format!(
+                "{name} {}",
+                d.get("req").str().trim_start_matches('^')
+            ));
+            for (names, guide) in GUIDES {
+                if names
+                    .iter()
+                    .any(|n| name == *n || (n.ends_with('-') && name.starts_with(n)))
+                {
+                    guides.insert(*guide);
+                }
+            }
+        }
+        if !deps.is_empty() {
+            println!("    deps: {}", deps.join(", "));
+        }
+    }
+
+    let (mut tests, mut unsafes) = (0, 0);
+    let mut others = BTreeSet::new();
+    git::walk(root, &mut |path| {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        match path.extension().and_then(|e| e.to_str()) {
+            Some("rs") => {
+                let source = std::fs::read_to_string(path).unwrap_or_default();
+                for line in lex::scan(&source) {
+                    tests +=
+                        usize::from(line.code.contains("test]") || line.code.contains("::test("));
+                    unsafes += usize::from(line.code.contains("unsafe {"));
+                    if line.code.contains("#![no_std]") {
+                        guides.insert("low-level.md");
+                    }
+                }
+            }
+            Some("py") => {
+                others.insert("Python: if you are porting it, read port-from-python.md");
+            }
+            Some("ts" | "tsx") if !name.ends_with(".d.ts") => {
+                others.insert("TypeScript: if you are porting it, read port-from-typescript.md");
+            }
+            _ => {}
+        }
+    });
+    println!("  about {tests} tests, {unsafes} unsafe blocks");
+    let tools: Vec<&str> = [
+        ("nextest", "nextest"),
+        ("miri", "miri"),
+        ("deny", "deny"),
+        ("audit", "audit"),
+    ]
+    .iter()
+    .filter(|(sub, _)| {
+        Command::new("cargo")
+            .args([sub, "--version"])
+            .current_dir(root)
+            .output()
+            .is_ok_and(|o| o.status.success())
+    })
+    .map(|(_, name)| *name)
+    .collect();
+    println!(
+        "  extra cargo tools: {}",
+        if tools.is_empty() {
+            "none".into()
+        } else {
+            tools.join(", ")
+        }
+    );
+    for other in others {
+        println!("  also has {other}");
+    }
+    if !guides.is_empty() {
+        let list: Vec<&str> = guides.into_iter().collect();
+        println!("read next: {}", list.join(", "));
+    }
+    Ok(())
+}

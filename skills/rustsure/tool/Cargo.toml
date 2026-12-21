@@ -1,0 +1,22 @@
+[package]
+name = "rustsure"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.74"
+description = "Gate Rust written by AI coding agents: look up real crate APIs, run the checks, catch the shortcuts."
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/EftodeAndreiFAF242/rustsure"
+keywords = ["ai", "agents", "lint", "ci", "skill"]
+categories = ["development-tools", "command-line-utilities"]
+
+# No dependencies on purpose: this is compiled on the user's machine the first
+# time an agent runs it, often offline or behind a company proxy.
+[dependencies]
+
+[profile.release]
+opt-level = 1
+debug = false
+
+# Keeps cargo from adopting this crate into the user's workspace when the skill
+# is installed inside their repository.
+[workspace]
