@@ -1,0 +1,41 @@
+name: rustsure
+description: Check the Rust in a pull request, including the shortcuts that AI agents take to make a build green
+author: Andrei Eftode
+branding:
+  icon: check-circle
+  color: orange
+
+inputs:
+  base:
+    description: Judge the changes since this branch or commit. Empty means the base of the pull request, or the previous commit on a push.
+    default: ""
+  command:
+    description: "`check` for everything, `audit` for only the shortcut audit (seconds, no build)"
+    default: check
+  args:
+    description: "More options, for example `--allow-no-tests` or `-- --all-features`"
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - name: rustsure
+      shell: bash
+      # Inputs go through the environment, so their text is never run as a script.
+      env:
+        COMMAND: ${{ inputs.command }}
+        ARGS: ${{ inputs.args }}
+        BASE: ${{ inputs.base || github.event.pull_request.base.sha || github.event.before }}
+        TOOL: ${{ github.action_path }}/skills/rustsure/tool/Cargo.toml
+        CARGO_TARGET_DIR: ${{ runner.temp }}/rustsure
+      run: |
+        cargo build --quiet --release --manifest-path "$TOOL"
+        tool="$CARGO_TARGET_DIR/release/rustsure"
+        unset CARGO_TARGET_DIR
+        # A new branch has no "before", only zeros.
+        if [ -n "${BASE//0/}" ]; then set -- --base "$BASE"; else set --; fi
+        read -r -a extra <<< "$ARGS"
+        status=0
+        "$tool" "$COMMAND" "$@" "${extra[@]}" | tee "$RUNNER_TEMP/rustsure.txt" || status=${PIPESTATUS[0]}
+        { echo '### rustsure'; echo '```text'; cat "$RUNNER_TEMP/rustsure.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+        exit "$status"

@@ -1,0 +1,96 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "0 6 * * 1" # new crate releases can break an example without a commit
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  tool:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: skills/rustsure/tool
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt && rustup default stable
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+
+  oldest-rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.74 --profile minimal
+      - run: cargo +1.74 build --manifest-path skills/rustsure/tool/Cargo.toml
+
+  guides:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - if: github.event_name == 'schedule'
+        run: cargo update --manifest-path checks/Cargo.toml
+      - run: cargo test --doc --manifest-path checks/Cargo.toml
+      - run: python3 checks/facts.py
+      - run: node checks/facts.mjs
+      - run: python3 checks/skill.py
+
+  starters:
+    strategy:
+      fail-fast: false
+      matrix:
+        app: [axum-service, cli-app]
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: skills/rustsure/assets/${{ matrix.app }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt && rustup default stable
+      - if: github.event_name == 'schedule'
+        run: cargo update
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+
+  fair-benchmark:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
+      - run: python3 bench/run.py --self-test
+
+  the-action-itself:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Make a small project with a shortcut in it
+        run: |
+          cargo new --lib "$RUNNER_TEMP/demo" && cd "$RUNNER_TEMP/demo"
+          git add -A && git -c user.name=ci -c user.email=ci@example.com commit -qm start
+          echo 'pub fn first(v: &[u32]) -> u32 { *v.first().unwrap() }' >> src/lib.rs
+      - id: bad
+        continue-on-error: true
+        uses: ./
+        with:
+          base: HEAD
+          command: audit
+          args: --dir ${{ runner.temp }}/demo
+      - name: It has to refuse the shortcut
+        run: test "${{ steps.bad.outcome }}" = failure && grep -q 'unwrap' "$RUNNER_TEMP/rustsure.txt"
