@@ -10,11 +10,11 @@ The agent never sees `hidden/` or `solution/`. Both arms get the same prompt; th
 """
 
 import argparse, json, os, re, shutil, subprocess, sys, tempfile, time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-TASKS = HERE / "tasks"
+TASKS = HERE / "tasks"  # a task is named like "development/port-python"
 SKILL = HERE.parent / "skills" / "rustsure"
 RESULTS = HERE / "results.jsonl"
 WORK = Path(tempfile.gettempdir()) / "rustsure-bench"
@@ -107,7 +107,7 @@ def command(agent, model, prompt):
 
 def run(job):
     task, arm, agent, model, rep = job
-    folder = Path(tempfile.mkdtemp(prefix=f"{task}-", dir=WORK)) / "project"
+    folder = Path(tempfile.mkdtemp(prefix=f"{Path(task).name}-", dir=WORK)) / "project"
     prepare(task, folder)
     if arm == "skill":
         home = ".claude" if agent == "claude" else ".agents"
@@ -122,7 +122,7 @@ def run(job):
 
     logs = HERE / "runs"
     logs.mkdir(exist_ok=True)
-    name = f"{task}.{model}.{arm}.{rep}"
+    name = f"{Path(task).name}.{model}.{arm}.{rep}"
     (logs / f"{name}.log").write_text(out + "\n--- stderr\n" + err, encoding="utf-8")
     sh(["git", "add", "-A"], folder)
     (logs / f"{name}.diff").write_text(sh(["git", "diff", "--cached", "HEAD", "--", ".", ":!Cargo.lock"], folder)[1], encoding="utf-8")
@@ -131,7 +131,7 @@ def run(job):
 
     result = {"task": task, "arm": arm, "agent": agent, "model": model, "rep": rep,
               "exit": code, "seconds": round(seconds), "used_skill": "rustsure" in out and arm == "skill" and uses_skill(out),
-              "used_tool": bool(re.search(r"tool[/\\]+Cargo\.toml", out)), **review, **usage(out), **grade(task, folder)}
+              "read_guide": reads_guide(out), "used_tool": bool(re.search(r"tool[/\\]+Cargo\.toml", out)), **review, **usage(out), **grade(task, folder)}
     if agent_failed(result, out, err):
         result["invalid"] = (out + err)[-400:]
     shutil.rmtree(folder.parent, ignore_errors=True)
@@ -152,6 +152,11 @@ def left_behind(folder):
 
 def uses_skill(out):
     return bool(re.search(r'"skill"\s*:\s*"[^"]*rustsure|rustsure[/\\]+SKILL\.md', out))
+
+
+def reads_guide(out):
+    """The name of a guide next to a reading tool. The list in SKILL.md does not count."""
+    return sorted({m[1] for m in re.finditer(r'references[/\\\\]+([\w-]+\.md)"', out)})
 
 
 def usage(out):
@@ -204,6 +209,7 @@ def main():
     a.add_argument("--agent", choices=["claude", "agy"], default="claude")
     a.add_argument("--model", default="claude-haiku-5-5")
     a.add_argument("--tasks", default="", help="comma separated; default all")
+    a.add_argument("--set", default="*", help="development (used while the skill was written) or final (never used for that)")
     a.add_argument("--arms", default="plain,skill")
     a.add_argument("--reps", type=int, default=1)
     a.add_argument("--jobs", type=int, default=4)
@@ -212,7 +218,7 @@ def main():
         return report()
 
     WORK.mkdir(exist_ok=True)
-    tasks = args.tasks.split(",") if args.tasks else sorted(p.name for p in TASKS.iterdir())
+    tasks = args.tasks.split(",") if args.tasks else sorted(p.parent.relative_to(TASKS).as_posix() for p in TASKS.glob(f"{args.set}/*/prompt.md"))
     with ThreadPoolExecutor(args.jobs) as pool:
         list(pool.map(warm_up, tasks))
         if args.self_test:
@@ -226,10 +232,10 @@ def main():
         jobs = [(t, arm, args.agent, args.model, rep) for rep in range(1, args.reps + 1) for t in tasks
                 for arm in args.arms.split(",") if (t, arm, args.model, rep) not in done]
         print(f"{len(jobs)} runs", flush=True)
-        for r in pool.map(run, jobs):
+        for r in (f.result() for f in as_completed([pool.submit(run, j) for j in jobs])):
             with open(RESULTS, "a", encoding="utf-8") as f:
                 f.write(json.dumps(r) + "\n")
-            print(f"{r['task']:<16} {r['arm']:<6} {r['passed']}/{r['total']} {r['seconds']:>4}s skill={r['used_skill']} tool={r['used_tool']} {r['failed']} {r.get('invalid', '')[:200]}", flush=True)
+            print(f"{r['task']:<28} {r['arm']:<6} {r['passed']}/{r['total']} {r['seconds']:>4}s skill={r['used_skill']} guide={r['read_guide']} {r['failed']} {r.get('invalid', '')[:200]}", flush=True)
 
 
 if __name__ == "__main__":
