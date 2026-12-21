@@ -67,11 +67,15 @@ jobs:
       - run: cargo test
 
   fair-benchmark:
+    strategy:
+      fail-fast: false
+      matrix:
+        set: [development, final]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
-      - run: python3 bench/run.py --self-test
+      - run: python3 bench/run.py --self-test --set ${{ matrix.set }}
 
   planted-shortcuts:
     runs-on: ubuntu-latest

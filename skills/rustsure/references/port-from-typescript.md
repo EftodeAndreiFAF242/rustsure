@@ -2,6 +2,16 @@
 
 The types help, but they are promises, not checks: values from JSON, `any` and `as` may not match them. The behaviour at run time is JavaScript's, and that is what you port.
 
+## Most often wrong
+
+- **`Math.round`** takes ties up, so -2.5 becomes -2. `f64::round` gives -3. Use `js_round` below.
+- **Text length and positions** count UTF-16 units. `chars().count()` is different for every emoji.
+- **`sort()` without a comparator** sorts as text, also numbers.
+- **Text to number.** `Number("")` is 0, and `parseInt("42px")` is 42. Rust's `parse` refuses both, but accepts `inf` and `nan`, which JavaScript does not.
+- **`a || b` and `if (x)`** treat `0`, `""` and `NaN` as missing. `NaN || 0` is 0.
+- **Order of object keys.** Keys that look like integers come first.
+- **Tests from your own head.** They repeat your assumption. Run the original with `node` and copy what it prints.
+
 ## Order of work
 
 1. Run the original and save inputs with outputs, edges included. If there is a test suite, port it first.

@@ -1,5 +1,13 @@
 # Low-level Rust: unsafe, FFI, embedded
 
+## Most often wrong
+
+- **A `// SAFETY:` comment that says "this is safe".** It has to answer every point of the function's `# Safety` section.
+- **Edge sizes.** Zero-sized types, zero capacity and an overflow in `len * size` break hand-written containers.
+- **A panic in the middle.** `clone`, `drop` or a closure from the caller can panic. The value must not be dropped twice after that.
+- **`unsafe impl Send` or `Sync` without a bound on `T`.**
+- **Trusting tests.** Undefined behaviour passes tests. Run Miri.
+
 ## Do you need unsafe at all?
 
 Mostly not. Check first: `split_at_mut` and `get_disjoint_mut` for two mutable parts, `bytemuck` or `zerocopy` for bytes to structs, `OnceLock` and `LazyLock` for globals, `chunks_exact` and iterators for speed. If the reason is speed, measure the safe version first.

@@ -246,7 +246,7 @@ fn rust_file(path: &str, change: &Change, lines: &[Line], source: &str, out: &mu
                 add(
                     Level::Block,
                     "blocking-in-async",
-                    format!("`{}` stops a runtime thread and every task on it; use the async version or `spawn_blocking`", call.trim_matches(['(', '.', ':'])),
+                    format!("`{}` stops a runtime thread and every task on it; use the async version or `spawn_blocking`", call.trim_matches(&['(', '.', ':'][..])),
                 );
             }
         }
@@ -344,7 +344,7 @@ fn manifest(path: &str, change: &Change, source: &str, out: &mut Vec<Finding>) {
     for (i, raw) in source.lines().enumerate() {
         let line = raw.split(" #").next().unwrap_or("").trim();
         if line.starts_with('[') {
-            section = line.trim_matches(['[', ']']).to_string();
+            section = line.trim_matches(&['[', ']'][..]).to_string();
         }
         if !change.touches(i + 1) || line.is_empty() || line.starts_with(['#', '[']) {
             continue;

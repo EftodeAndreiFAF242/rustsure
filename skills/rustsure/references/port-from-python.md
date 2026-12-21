@@ -2,6 +2,15 @@
 
 A port is right when it does what the original does, including the odd parts. Do not improve and port in the same step.
 
+## Most often wrong
+
+- **`//` and `%` with negative numbers.** Use `div_euclid` and `rem_euclid` for a positive divisor.
+- **`round()`.** Python rounds the exact binary value and takes ties to even. Use `round_ties_even`, or `format!("{x:.2}").parse()` for decimals. `(x * 100.0).round() / 100.0` is wrong.
+- **Text positions.** Python counts characters, Rust counts bytes, and a slice outside the range is no error in Python.
+- **Order.** A dict keeps insertion order, a `HashMap` does not. `max` returns the first maximum, `max_by_key` the last.
+- **Input.** `int()` accepts spaces, a sign and `1_000`; `parse` accepts only the sign.
+- **Tests from your own head.** They repeat your assumption. Run the original and copy what it prints.
+
 ## Order of work
 
 1. **Run the original first.** Collect inputs that hit every branch, plus the edges: empty, negative, huge, non-ASCII, duplicates, bad input. Save input and output as files.

@@ -25,7 +25,7 @@ Run it from the user's project. Below it is written as `rustsure`. The first run
 
 | Command | Use it |
 |---|---|
-| `rustsure scan` | First, in an existing project: crates, versions, which guide to read |
+| `rustsure scan` | First, in an existing project: crates, versions, which guide to read and what goes wrong most often in this kind of work |
 | `rustsure api <crate> <name>` | Before you call something you are not certain about. Shows the real signature in the version this project uses, and marks deprecated items |
 | `rustsure check --fast` | After each small piece: compile errors grouped by cause, new lints, shortcuts |
 | `rustsure check` | To run the tests, and before you say it is done. Unlike `cargo test`, it stops a test that hangs and names it |

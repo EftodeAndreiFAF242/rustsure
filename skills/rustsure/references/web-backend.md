@@ -2,6 +2,14 @@
 
 Default stack: `axum` 0.8, `tokio`, `sqlx` 0.9, `serde`, `tower-http` 0.7, `tracing`, `thiserror`. If the project already uses something else, stay with it. The starter in `assets/axum-service/` has all of the points below in place, with tests.
 
+## Most often wrong
+
+- **Read, decide, write in separate statements.** Two requests at the same moment both pass the check: the last item is sold twice, a balance goes below zero. Decide inside one SQL statement, let a `UNIQUE` constraint decide, or take the write lock first (see Database). A plain transaction does not prevent it.
+- **Not testing that.** Send the same request 20 times at once and count the successes.
+- **Wrong status.** A missing row is 404, a duplicate 409, bad input 422. A 500 is only for our own faults, and its cause goes to the log, not to the client.
+- **A list without limits.** Page it, and cap the page size at both ends: in SQLite `LIMIT -1` means everything.
+- **Old names from memory.** See the table of versions below, and use `rustsure api`.
+
 ## Shape
 
 ```text
@@ -104,6 +112,7 @@ impl<S: Send + Sync> FromRequestParts<S> for CurrentUser {
 UPDATE accounts SET balance = balance - $1 WHERE id = $2 AND balance >= $1
 ```
 
+- When one statement cannot decide, take the lock before you read. SQLite: `db.begin_with("BEGIN IMMEDIATE")`. Postgres: `SELECT .. FOR UPDATE` on the row that everybody shares.
 - Uniqueness: rely on the `UNIQUE` constraint and turn its error into 409. Checking first has a gap.
 
 ```rust

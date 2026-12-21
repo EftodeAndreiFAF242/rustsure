@@ -2,6 +2,14 @@
 
 Default stack: `clap` 4 with derive, `anyhow` in `main`, `thiserror` in the library, `assert_cmd` for tests. The starter in `assets/cli-app/` shows all of it.
 
+## Most often wrong
+
+- **A closed pipe** (`tool | head`): `println!` panics. Use `writeln!` and treat `BrokenPipe` as a normal end.
+- **Half a result.** On an error, the exit code is not 0, the message goes to stderr, and stdout does not look like a complete answer.
+- **Lost output.** `BufWriter` hides errors when it is dropped. Call `flush()?`.
+- **Money and other exact amounts in `f64`.** Add integers, with `checked_add`.
+- **Line numbers in messages** are wrong as soon as a quoted field spans lines. Ask the parser for the position.
+
 ## What users and scripts expect
 
 - Results go to stdout, everything else to stderr. `tool | jq` must work.

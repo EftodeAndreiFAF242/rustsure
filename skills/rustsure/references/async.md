@@ -2,6 +2,15 @@
 
 Use async for waiting on many things (network, timers). For computing, use threads or `rayon`. If the program handles one thing at a time, plain blocking code is simpler and fine.
 
+## Most often wrong
+
+- **A blocking call in a task** (`std::fs`, `std::thread::sleep`, hashing, long loops) stops every other task on that thread.
+- **A lock held over an `.await`**, also a hidden one in the head of a `match` or `if let`.
+- **A caller that goes away drops its future** at the last `.await`. Work that others wait for, or that must finish, belongs in its own task.
+- **A panic in a spawned task is silent.** Await the `JoinHandle` and handle its error, or the ones who wait for the result wait for ever.
+- **One task per item** of a list whose size you do not control. Set a limit.
+- **`select!` loops that never end**, because one branch only waits.
+
 ## Never block the runtime
 
 A task runs until its next `.await`. Whatever takes long between two awaits stops every other task on that thread.

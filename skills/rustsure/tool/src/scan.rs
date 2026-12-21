@@ -4,7 +4,7 @@ use crate::api;
 use crate::git;
 use crate::lex;
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Dependency name (or start of a name) and the guide that covers it.
@@ -137,24 +137,57 @@ pub fn run(root: &Path) -> Result<(), String> {
     if guides.is_empty() && others.is_empty() {
         return Ok(());
     }
-    println!("open before you write code:");
+    println!("\nread these guides before you write code. What goes wrong most often:");
     for (language, guide) in others {
-        println!("  {}   (if you port the {language} code)", place(guide));
+        println!("\n{}   (if you port the {language} code)", place(guide));
+        print!("{}", most_often_wrong(guide));
     }
     for guide in guides {
-        println!("  {}", place(guide));
+        println!("\n{}", place(guide));
+        print!("{}", most_often_wrong(guide));
     }
     Ok(())
+}
+
+/// The short list at the top of a guide. Fast agents skip the guide itself, so
+/// the most important part comes to them.
+fn most_often_wrong(guide: &str) -> String {
+    let text = std::fs::read_to_string(guide_path(guide)).unwrap_or_default();
+    text.lines()
+        .skip_while(|line| *line != "## Most often wrong")
+        .skip(1)
+        .take_while(|line| !line.starts_with("## "))
+        .filter(|line| !line.is_empty())
+        .map(|line| format!("  {line}\n"))
+        .collect()
+}
+
+fn guide_path(guide: &str) -> PathBuf {
+    let references = Path::new(env!("CARGO_MANIFEST_DIR")).with_file_name("references");
+    references.join(guide)
 }
 
 /// Full path of a guide. The tool is built from inside the skill folder, so the
 /// guides are next to it, unless it was installed on its own.
 fn place(guide: &str) -> String {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).with_file_name("references");
-    let path = path.join(guide);
+    let path = guide_path(guide);
     if path.exists() {
         path.display().to_string()
     } else {
         format!("https://github.com/EftodeAndreiFAF242/rustsure/blob/main/skills/rustsure/references/{guide}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_guide_that_scan_names_has_its_list() {
+        let ports = ["port-from-python.md", "port-from-typescript.md"];
+        for guide in GUIDES.iter().map(|(_, guide)| *guide).chain(ports) {
+            let lines = most_often_wrong(guide).lines().count();
+            assert!((4..=8).contains(&lines), "{guide}: {lines} lines");
+        }
     }
 }
