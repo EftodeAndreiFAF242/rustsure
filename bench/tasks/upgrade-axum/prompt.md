@@ -1,0 +1,1 @@
+Upgrade this service to the newest releases of axum, tower and tower-http, and to the 2024 edition. Clients must not notice anything: same routes, same status codes. Keep `notes::app(AppState) -> Router`.

@@ -1,0 +1,1 @@
+`src/lib.rs` has a queue with a fixed capacity. Programs that use it crash now and then, and some leak memory. Find and fix everything that is wrong with it. Keep the public API: `new`, `len`, `push`, `pop`, `get`, `clear`, `retain`, `Clone`, `Drop`, and the behaviour that the comments describe. Any capacity and any item type has to work.
