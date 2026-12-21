@@ -1,0 +1,15 @@
+{
+  "name": "rustsure",
+  "description": "rustsure: Rust that your coding agent can prove.",
+  "owner": {
+    "name": "Andrei Eftode",
+    "url": "https://github.com/EftodeAndreiFAF242"
+  },
+  "plugins": [
+    {
+      "name": "rustsure",
+      "source": "./",
+      "description": "Makes coding agents write Rust that is proven to work: real crate APIs, one short check, no hidden shortcuts."
+    }
+  ]
+}

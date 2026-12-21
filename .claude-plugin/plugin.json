@@ -1,0 +1,10 @@
+{
+  "name": "rustsure",
+  "version": "0.1.0",
+  "description": "Makes coding agents write Rust that is proven to work: real crate APIs, one short check, no hidden shortcuts.",
+  "author": { "name": "Andrei Eftode", "url": "https://github.com/EftodeAndreiFAF242" },
+  "homepage": "https://github.com/EftodeAndreiFAF242/rustsure",
+  "repository": "https://github.com/EftodeAndreiFAF242/rustsure",
+  "license": "MIT OR Apache-2.0",
+  "keywords": ["rust", "agent-skill", "code-quality", "clippy", "axum", "tokio", "porting"]
+}

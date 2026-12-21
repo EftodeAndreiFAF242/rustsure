@@ -1,0 +1,36 @@
+"""Checks the skill folder against the Agent Skills specification and for dead links."""
+
+import json
+import re
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+SKILL = ROOT / "skills/rustsure"
+text = (SKILL / "SKILL.md").read_text(encoding="utf-8")
+_, front, body = text.split("---\n", 2)
+fields = dict(line.split(": ", 1) for line in front.strip().splitlines())
+
+assert set(fields) <= {"name", "description", "license", "compatibility", "metadata", "allowed-tools"}, fields.keys()
+assert fields["name"] == SKILL.name
+assert len(fields["description"]) <= 1024, len(fields["description"])
+assert len(fields["compatibility"]) <= 500
+assert len(body.splitlines()) < 500
+
+guides = {p.name for p in (SKILL / "references").glob("*.md")}
+linked = set(re.findall(r"references/([\w-]+\.md)", body))
+assert guides == linked, f"not linked or missing: {guides ^ linked}"
+for path in re.findall(r"`(assets/[\w/-]+)`", body):
+    assert (SKILL / path).is_dir(), path
+for guide in guides:
+    for other in re.findall(r"`([\w-]+\.md)`", (SKILL / "references" / guide).read_text(encoding="utf-8")):
+        assert other in guides, f"{guide} points to {other}"
+
+checked = set(re.findall(r'"([\w-]+\.md)"', (ROOT / "checks/src/lib.rs").read_text(encoding="utf-8")))
+assert checked == guides, f"examples not tested: {guides ^ checked}"
+
+plugin = json.loads((ROOT / ".claude-plugin/plugin.json").read_text(encoding="utf-8"))
+market = json.loads((ROOT / ".claude-plugin/marketplace.json").read_text(encoding="utf-8"))
+cargo = (SKILL / "tool/Cargo.toml").read_text(encoding="utf-8")
+assert plugin["name"] == market["plugins"][0]["name"] == "rustsure"
+assert f'version = "{plugin["version"]}"' in cargo, "plugin.json and Cargo.toml differ in version"
+print(f"skill is valid: {len(guides)} guides, about {len(text) // 4} tokens in SKILL.md")
