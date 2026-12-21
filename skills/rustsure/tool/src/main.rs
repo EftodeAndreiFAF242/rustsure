@@ -23,7 +23,7 @@ rustsure: look up real APIs, run the checks, catch the shortcuts
 options
   --base <ref>          judge everything since <ref>, not only uncommitted work
   --fast                compile, lint and audit; no fmt, no tests
-  --timeout <seconds>   stop tests that hang (default 600)
+  --timeout <seconds>   stop when the tests print nothing for this long (default 65)
   --allow-no-tests      accept a project where no test runs
   --allow-fewer-tests   accept that tests were removed on purpose
   --dir <path>          run in another folder
@@ -68,7 +68,8 @@ fn parse(args: &[String]) -> Result<Args, String> {
             fast: false,
             allow_no_tests: false,
             allow_fewer_tests: false,
-            timeout: Duration::from_secs(600),
+            // Just after cargo has named the tests that run for over 60 s.
+            timeout: Duration::from_secs(65),
             cargo_args: Vec::new(),
         },
     };

@@ -370,12 +370,22 @@ fn test_stage(root: &Path, options: &Options) -> Result<Tests, String> {
         .args(["test", "--workspace", "--no-fail-fast"])
         .args(&options.cargo_args)
         .current_dir(root);
-    let Some((ok, text)) = run_with_timeout(command, options.timeout)? else {
-        println!(
-            "  FAIL  test    still running after {} s, so it was stopped. Look for a deadlock (a lock held across `.await`, a channel whose sender is never dropped) or a loop without an exit.",
-            options.timeout.as_secs()
-        );
-        return Ok(Tests::Failed);
+    let (ok, text) = match run_until_silent(command, options.timeout)? {
+        Run::Ended(ok, text) => (ok, text),
+        Run::Hung(text) => {
+            let stuck = stuck_tests(&text);
+            println!(
+                "  FAIL  test    no output for {} s, so it was stopped. {}",
+                options.timeout.as_secs(),
+                if stuck.is_empty() {
+                    "Run the tests one by one to find the one that hangs.".to_string()
+                } else {
+                    format!("Still running: {}", stuck.join(", "))
+                }
+            );
+            println!("        Usual causes: a `select!` or `recv` loop that never ends because a branch or a sender is still alive, a lock taken twice, a loop without an exit. If the test is only slow, raise --timeout.");
+            return Ok(Tests::Failed);
+        }
     };
 
     let (passed, failures, ignored) = count_results(&text);
@@ -458,11 +468,15 @@ fn print_tail(text: &str, count: usize) {
     }
 }
 
-/// Runs to the end and returns (success, output), or None when time ran out.
-fn run_with_timeout(
-    mut command: Command,
-    limit: Duration,
-) -> Result<Option<(bool, String)>, String> {
+enum Run {
+    Ended(bool, String),
+    /// The output so far.
+    Hung(String),
+}
+
+/// Runs to the end, or until the tests print nothing for `limit`. Compiling may
+/// take as long as it needs; the clock starts with the first test.
+fn run_until_silent(mut command: Command, limit: Duration) -> Result<Run, String> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -486,20 +500,44 @@ fn run_with_timeout(
 
     // Test results go to stdout; keep stderr apart so its lines do not cut into them.
     let (mut stdout, mut stderr) = (String::new(), String::new());
-    let start = Instant::now();
+    let mut last_sign = Instant::now();
     loop {
-        match receive.recv_timeout(limit.saturating_sub(start.elapsed())) {
-            Ok((true, line)) => stdout.push_str(&line),
-            Ok((false, line)) => stderr.push_str(&line),
+        let left = if stdout.is_empty() {
+            Duration::from_secs(3600)
+        } else {
+            limit.saturating_sub(last_sign.elapsed())
+        };
+        match receive.recv_timeout(left) {
+            Ok((is_stdout, line)) => {
+                // Cargo reports a slow test after 60 s. That is no sign of progress.
+                if !line.contains(SLOW_TEST) {
+                    last_sign = Instant::now();
+                }
+                if is_stdout {
+                    stdout.push_str(&line);
+                } else {
+                    stderr.push_str(&line);
+                }
+            }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 kill_tree(&mut child);
-                return Ok(None);
+                return Ok(Run::Hung(stdout));
             }
         }
     }
     let status = child.wait().map_err(|e| e.to_string())?;
-    Ok(Some((status.success(), stderr + &stdout)))
+    Ok(Run::Ended(status.success(), stderr + &stdout))
+}
+
+const SLOW_TEST: &str = " has been running for over ";
+
+/// `test a::b has been running for over 60 seconds`
+fn stuck_tests(text: &str) -> Vec<&str> {
+    text.lines()
+        .filter_map(|l| l.strip_prefix("test ")?.split_once(SLOW_TEST))
+        .map(|(name, _)| name)
+        .collect()
 }
 
 fn forward(
@@ -568,20 +606,27 @@ mod tests {
     }
 
     #[test]
-    fn stops_a_command_that_hangs() {
+    fn names_the_stuck_test() {
+        let text =
+            "running 2 tests\ntest a ... ok\ntest t::b has been running for over 60 seconds\n";
+        assert_eq!(stuck_tests(text), ["t::b"]);
+    }
+
+    #[test]
+    fn stops_a_command_that_goes_silent() {
         let mut command = if cfg!(windows) {
-            let mut c = Command::new("ping");
-            c.args(["-n", "30", "127.0.0.1"]);
+            let mut c = Command::new("cmd");
+            c.args(["/C", "echo running 1 test&ping -n 30 127.0.0.1 >nul"]);
             c
         } else {
-            let mut c = Command::new("sleep");
-            c.arg("30");
+            let mut c = Command::new("sh");
+            c.args(["-c", "echo running 1 test; sleep 30"]);
             c
         };
         command.env("LC_ALL", "C");
         let start = Instant::now();
-        let result = run_with_timeout(command, Duration::from_millis(300)).unwrap();
-        assert!(result.is_none());
+        let result = run_until_silent(command, Duration::from_millis(300)).unwrap();
+        assert!(matches!(result, Run::Hung(text) if text.starts_with("running 1 test")));
         assert!(start.elapsed() < Duration::from_secs(10));
     }
 }

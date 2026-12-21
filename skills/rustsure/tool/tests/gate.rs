@@ -229,7 +229,7 @@ fn failing_and_hanging_tests_fail() {
         &LIB.replace("assert_eq!(half(4), Some(2));", hang),
     );
     let (code, text) = p.run(&["check", "--timeout", "8"]);
-    has(&text, &["still running after 8 s"]);
+    has(&text, &["no output for 8 s"]);
     assert_eq!(code, 1);
 }
 
