@@ -28,7 +28,7 @@ Run it from the user's project. Below it is written as `rustsure`. The first run
 | `rustsure scan` | First, in an existing project: crates, versions, which guide to read |
 | `rustsure api <crate> <name>` | Before you call something you are not certain about. Shows the real signature in the version this project uses, and marks deprecated items |
 | `rustsure check --fast` | After each small piece: compile errors grouped by cause, new lints, shortcuts |
-| `rustsure check` | Before you say it is done: the same, plus format and tests |
+| `rustsure check` | To run the tests, and before you say it is done. Unlike `cargo test`, it stops a test that hangs and names it |
 | `rustsure check --base main` | When the work is already committed |
 
 If the skill folder is read-only, set `CARGO_TARGET_DIR` to a temp folder for this command. If the project's `.cargo/config.toml` sets a build target, add `--target` with the host triple before `--`. If the tool cannot run at all, run `cargo fmt --check`, `cargo clippy --all-targets` and `cargo test` yourself.

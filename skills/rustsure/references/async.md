@@ -106,6 +106,7 @@ assert_eq!((good, crashed), (2, 1));
 Any future can be dropped at any `.await`: by `select!`, by `timeout`, or because the HTTP client hung up. Code after that await never runs.
 
 - In a `select!` loop use only operations that are safe to cancel: `recv()`, `accept()`, `sleep`, `Interval::tick`, `CancellationToken::cancelled`. `read_exact`, `read_line` and `write_all` are not; a part of the data is lost. Create such a future once outside the loop, pin it and poll `&mut fut`.
+- `else => break` in `select!` runs only when every branch is switched off. A branch that merely waits, such as `stop.cancelled()`, keeps the loop alive for ever. Write the exit condition yourself: `while open || !tasks.is_empty()`.
 - Steps that must happen together (take money, write the order) go in one database transaction, or in a spawned task that the caller waits for.
 - Clean up in `Drop`, not in lines after an await.
 
