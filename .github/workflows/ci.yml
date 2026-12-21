@@ -70,7 +70,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        set: [development, final]
+        set: [development, final, later]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

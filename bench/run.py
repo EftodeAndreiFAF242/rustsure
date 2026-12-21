@@ -176,14 +176,14 @@ def agent_failed(r, out, err):
     return r["exit"] not in (0, -9) and r["seconds"] < 60
 
 
-def load():
-    if not RESULTS.exists():
+def load(file):
+    if not file.exists():
         return []
-    return [json.loads(l) for l in RESULTS.read_text(encoding="utf-8").splitlines() if l.strip()]
+    return [json.loads(l) for l in file.read_text(encoding="utf-8").splitlines() if l.strip()]
 
 
-def report():
-    rows = [r for r in load() if "invalid" not in r]
+def report(file):
+    rows = [r for r in load(file) if "invalid" not in r]
     for model in sorted({r["model"] for r in rows}):
         print(f"\n### {model}\n\n| Task | Without | With rustsure |\n|---|---:|---:|")
         sums = {}
@@ -206,16 +206,17 @@ def main():
     a = argparse.ArgumentParser()
     a.add_argument("--self-test", action="store_true")
     a.add_argument("--report", action="store_true")
+    a.add_argument("--results", type=Path, default=RESULTS, help="file to add the runs to, and to report from")
     a.add_argument("--agent", choices=["claude", "agy"], default="claude")
     a.add_argument("--model", default="claude-haiku-5-5")
     a.add_argument("--tasks", default="", help="comma separated; default all")
-    a.add_argument("--set", default="*", help="development (used while the skill was written) or final (never used for that)")
+    a.add_argument("--set", default="*", help="development, final or later; see bench/README.md")
     a.add_argument("--arms", default="plain,skill")
     a.add_argument("--reps", type=int, default=1)
     a.add_argument("--jobs", type=int, default=4)
     args = a.parse_args()
     if args.report:
-        return report()
+        return report(args.results)
 
     WORK.mkdir(exist_ok=True)
     tasks = args.tasks.split(",") if args.tasks else sorted(p.parent.relative_to(TASKS).as_posix() for p in TASKS.glob(f"{args.set}/*/prompt.md"))
@@ -228,12 +229,12 @@ def main():
                 bad += not ok
                 print(f"{'ok  ' if ok else 'BAD '} {task}: start {before['passed']}/{before['total']}, solution {after['passed']}/{after['total']}", after["failed"] or "", after["error"][-900:])
             sys.exit(bool(bad))
-        done = {(r["task"], r["arm"], r["model"], r["rep"]) for r in load() if "invalid" not in r}
+        done = {(r["task"], r["arm"], r["model"], r["rep"]) for r in load(args.results) if "invalid" not in r}
         jobs = [(t, arm, args.agent, args.model, rep) for rep in range(1, args.reps + 1) for t in tasks
                 for arm in args.arms.split(",") if (t, arm, args.model, rep) not in done]
         print(f"{len(jobs)} runs", flush=True)
         for r in (f.result() for f in as_completed([pool.submit(run, j) for j in jobs])):
-            with open(RESULTS, "a", encoding="utf-8") as f:
+            with open(args.results, "a", encoding="utf-8") as f:
                 f.write(json.dumps(r) + "\n")
             print(f"{r['task']:<28} {r['arm']:<6} {r['passed']}/{r['total']} {r['seconds']:>4}s skill={r['used_skill']} guide={r['read_guide']} {r['failed']} {r.get('invalid', '')[:200]}", flush=True)
 

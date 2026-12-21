@@ -1,0 +1,5 @@
+CREATE TABLE codes (
+    code TEXT    PRIMARY KEY NOT NULL,
+    cents INTEGER NOT NULL,
+    uses  INTEGER NOT NULL
+);
