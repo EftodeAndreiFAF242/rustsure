@@ -33,26 +33,9 @@ Run it from the user's project. Below it is written as `rustsure`. The first run
 
 If the skill folder is read-only, set `CARGO_TARGET_DIR` to a temp folder for this command. If the project's `.cargo/config.toml` sets a build target, add `--target` with the host triple before `--`. If the tool cannot run at all, run `cargo fmt --check`, `cargo clippy --all-targets` and `cargo test` yourself.
 
-## How to work
-
-1. **Look.** Read the code and the guide for the task (table below). Match the style and the crates that are already there.
-2. **Pin down the behaviour.** List the inputs that could go wrong: empty, huge, negative, non-ASCII, duplicate, concurrent, missing. When porting, run the original and record what it really does.
-3. **Decide the data before the code.** For each main value: who owns it, who only looks at it, what can fail. Write the types and signatures, then the bodies.
-4. **Build in small pieces** and run `check --fast` after each. Ten errors from one piece are readable; two hundred are not.
-5. **Prove it.** Write tests for the list from step 2, not only the happy path. Check that a new test can fail.
-6. **Run `rustsure check`** and act on the verdict:
-   - `FAIL`: fix the cause.
-   - `UNPROVEN`: no test ran. Write one.
-   - `PASS`: the listed checks passed. It does not mean that the requirements are met; compare with the request once more.
-7. **Report honestly**: the verdict, what you did not test, and any shortcut you kept and why.
-
-When the same compiler error survives two attempts, stop editing that line. The ownership plan is wrong, not the syntax. Read `references/compiler-errors.md` and change the plan.
-
-When the audit flags something, fix it. `// rustsure: ok <reason>` is for the rare line that is right as it stands, with a reason a reviewer would accept.
-
 ## Guides
 
-Read the one that fits, not all of them.
+Open the one that fits before you write code. One is usually enough.
 
 | Task | File |
 |---|---|
@@ -69,6 +52,24 @@ Read the one that fits, not all of them.
 | It is too slow | `references/performance.md` |
 
 The starters compile, pass their tests and use current crate versions. For a new project, copy one and rename it; that is faster and safer than writing `Cargo.toml` from memory.
+
+## How to work
+
+1. **Open the guide for the task** (table above) before you write code. It lists the places where a careful agent still goes wrong, and the tests you write yourself will not reveal them: they repeat your own assumption. In our test runs, agents that skipped the guide failed in exactly such places.
+2. **Look at the project.** Run `rustsure scan`. Match the style and the crates that are already there.
+3. **Pin down the behaviour.** List the inputs that could go wrong: empty, huge, negative, non-ASCII, duplicate, concurrent, missing. When porting, run the original and record what it really does.
+4. **Decide the data before the code.** For each main value: who owns it, who only looks at it, what can fail. Write the types and signatures, then the bodies.
+5. **Build in small pieces** and run `check --fast` after each. Ten errors from one piece are readable; two hundred are not.
+6. **Prove it.** Write tests for the list from step 3, not only the happy path. Check that a new test can fail.
+7. **Run `rustsure check`** and act on the verdict:
+   - `FAIL`: fix the cause.
+   - `UNPROVEN`: no test ran. Write one.
+   - `PASS`: the listed checks passed. It does not mean that the requirements are met; compare with the request once more.
+8. **Report honestly**: the verdict, what you did not test, and any shortcut you kept and why.
+
+When the same compiler error survives two attempts, stop editing that line. The ownership plan is wrong, not the syntax. Read `references/compiler-errors.md` and change the plan.
+
+When the audit flags something, fix it. `// rustsure: ok <reason>` is for the rare line that is right as it stands, with a reason a reviewer would accept.
 
 ## Compiles, passes clippy, still wrong
 

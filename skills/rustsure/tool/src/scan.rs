@@ -101,10 +101,10 @@ pub fn run(root: &Path) -> Result<(), String> {
                 }
             }
             Some("py") => {
-                others.insert("Python: if you are porting it, read port-from-python.md");
+                others.insert(("Python", "port-from-python.md"));
             }
             Some("ts" | "tsx") if !name.ends_with(".d.ts") => {
-                others.insert("TypeScript: if you are porting it, read port-from-typescript.md");
+                others.insert(("TypeScript", "port-from-typescript.md"));
             }
             _ => {}
         }
@@ -134,12 +134,27 @@ pub fn run(root: &Path) -> Result<(), String> {
             tools.join(", ")
         }
     );
-    for other in others {
-        println!("  also has {other}");
+    if guides.is_empty() && others.is_empty() {
+        return Ok(());
     }
-    if !guides.is_empty() {
-        let list: Vec<&str> = guides.into_iter().collect();
-        println!("read next: {}", list.join(", "));
+    println!("open before you write code:");
+    for (language, guide) in others {
+        println!("  {}   (if you port the {language} code)", place(guide));
+    }
+    for guide in guides {
+        println!("  {}", place(guide));
     }
     Ok(())
+}
+
+/// Full path of a guide. The tool is built from inside the skill folder, so the
+/// guides are next to it, unless it was installed on its own.
+fn place(guide: &str) -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).with_file_name("references");
+    let path = path.join(guide);
+    if path.exists() {
+        path.display().to_string()
+    } else {
+        format!("https://github.com/EftodeAndreiFAF242/rustsure/blob/main/skills/rustsure/references/{guide}")
+    }
 }
