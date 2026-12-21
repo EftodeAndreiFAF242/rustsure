@@ -73,6 +73,13 @@ jobs:
       - run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
       - run: python3 bench/run.py --self-test
 
+  planted-shortcuts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt && rustup default stable
+      - run: python3 bench/planted/run.py >> "$GITHUB_STEP_SUMMARY"
+
   the-action-itself:
     runs-on: ubuntu-latest
     steps:
