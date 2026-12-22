@@ -140,7 +140,7 @@ fn github_shows_findings_on_the_lines() {
         "pub fn first(v: &[u32]) -> u32 {\n    *v.first().unwrap()\n}\n",
     );
     // The path starts at the top of the repository, not at the project.
-    let mark = "\n::error file=backend/src/lib.rs,line=2,title=rustsure%3A unwrap::panics on";
+    let mark = "\n::error file=backend/src/lib.rs,line=2,title=rustsure%3A unwrap::panics when";
     let (code, text) = p.run(&["audit", "--github", "--dir", "backend"]);
     assert_eq!(code, 1, "{text}");
     has(&text, &[mark]);
