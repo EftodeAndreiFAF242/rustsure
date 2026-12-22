@@ -1,0 +1,68 @@
+# Installs rustsure from the public repository, the way the README says, without
+# checking this repository out. Finds the day on which a download stops working.
+name: install
+
+on:
+  pull_request:
+    paths: [.github/workflows/install.yml]
+  release:
+    types: [published]
+  schedule:
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  with-npx:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt && rustup default stable
+      - name: A new project
+        run: |
+          git config --global user.name ci && git config --global user.email ci@example.com
+          cargo new --lib demo && cd demo
+          git add -A && git commit -qm start
+      - name: Install the skill
+        working-directory: demo
+        run: npx --yes skills add EftodeAndreiFAF242/rustsure --yes
+      - name: The checker runs from there
+        working-directory: demo
+        run: |
+          echo 'pub fn twice(n: u32) -> u32 { n.saturating_mul(2) }' >> src/lib.rs
+          cargo fmt
+          cargo run -q --release --manifest-path .agents/skills/rustsure/tool/Cargo.toml -- check
+
+  with-cargo:
+    runs-on: ubuntu-latest
+    steps:
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo install --locked --git https://github.com/EftodeAndreiFAF242/rustsure rustsure
+      - run: rustsure --version
+
+  as-an-action:
+    runs-on: ubuntu-latest
+    steps:
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: A project with a shortcut in it
+        run: |
+          cargo new --lib "$RUNNER_TEMP/demo" && cd "$RUNNER_TEMP/demo"
+          git add -A && git -c user.name=ci -c user.email=ci@example.com commit -qm start
+          echo 'pub fn first(v: &[u32]) -> u32 { *v.first().unwrap() }' >> src/lib.rs
+      - id: bad
+        continue-on-error: true
+        uses: EftodeAndreiFAF242/rustsure@main
+        with:
+          base: HEAD
+          command: audit
+          args: --dir ${{ runner.temp }}/demo
+      - name: It has to refuse the shortcut
+        run: test "${{ steps.bad.outcome }}" = failure && grep -q 'unwrap' "$RUNNER_TEMP/rustsure.txt"
