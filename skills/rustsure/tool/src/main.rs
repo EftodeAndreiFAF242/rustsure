@@ -4,6 +4,7 @@ mod api;
 mod audit;
 mod check;
 mod git;
+mod init;
 mod json;
 mod lex;
 mod scan;
@@ -19,6 +20,7 @@ rustsure: look up real APIs, run the checks, catch the shortcuts
   rustsure api <crate> [name]       public items of the crate version in use
   rustsure check [options]          fmt + clippy + audit + tests, in one digest
   rustsure audit [options]          only the shortcut audit (instant)
+  rustsure init                     write the steps into AGENTS.md, for models that do not open skills
 
 options
   --base <ref>          judge everything since <ref>, not only uncommitted work
@@ -129,6 +131,7 @@ fn dispatch(args: &[String]) -> Result<ExitCode, String> {
         }
         ["api", krate] => api::run(&workspace(&args.dir)?, krate, None)?,
         ["api", krate, name] => api::run(&workspace(&args.dir)?, krate, Some(name))?,
+        ["init"] => init::run(&workspace(&args.dir)?)?,
         ["scan"] => scan::run(&workspace(&args.dir)?)?,
         _ => return Err(format!("unknown command `{}`\n\n{HELP}", words.join(" "))),
     }
