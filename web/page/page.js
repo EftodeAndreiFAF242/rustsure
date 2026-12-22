@@ -79,14 +79,17 @@ function mark(findings, lines) {
   seen = now;
 }
 
-// A loop as a pen draws it: the ends cross and do not meet.
+// The ring of the mark: it starts inside, runs anticlockwise, and ends outside of its start.
 function ring(x, y, width, height) {
-  const [l, r, t, b] = [x - 6, x + width + 6, y - 1, y + height + 1];
-  const [middle, bend] = [(t + b) / 2, Math.min(26, (r - l) / 3)];
-  return `M${l + bend * 1.3} ${t + 3} C${l + 4} ${t} ${l - 3} ${middle - 5} ${l} ${middle + 2}`
-    + ` C${l + 3} ${b + 1} ${l + bend} ${b + 1} ${(l + r) / 2} ${b}`
-    + ` C${r - bend / 2} ${b - 1} ${r + 3} ${b - 3} ${r} ${middle - 2}`
-    + ` C${r - 3} ${t - 2} ${r - bend} ${t - 2} ${l + bend * 0.7} ${t + 1}`;
+  const [cx, cy, rx, ry] = [x + width / 2, y + height / 2, width / 2 + 8, height * 0.6];
+  const steps = 24;
+  const points = Array.from({ length: steps + 1 }, (_, i) => {
+    const angle = (-55 - (326 * i) / steps) * (Math.PI / 180);
+    const [cos, sin] = [Math.cos(angle), Math.sin(angle)];
+    const size = (0.92 + (0.24 * i) / steps) * (Math.abs(cos) ** 2.5 + Math.abs(sin) ** 2.5) ** (-1 / 2.5);
+    return `${(cx + rx * size * cos).toFixed(1)} ${(cy + ry * size * sin).toFixed(1)}`;
+  });
+  return `M${points.join("L")}`;
 }
 
 function annotate(findings) {
@@ -127,7 +130,9 @@ function tell(findings, tooLong) {
     : ["No shortcut found in this change.", "The tool would now build it and run Clippy and the tests."];
   const small = document.createElement("small");
   small.textContent = second;
-  $("verdict").replaceChildren(first, small);
+  const line = document.createElement(stops && !tooLong ? "span" : "div");
+  line.textContent = first;
+  $("verdict").replaceChildren(line, small);
 }
 
 function show(which) {

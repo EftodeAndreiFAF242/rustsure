@@ -5,85 +5,84 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>rustsure: try the check on your Rust code</title>
 <meta name="description" content="Paste a Rust change. rustsure marks the shortcuts that compile, pass Clippy, and are still not right. Runs in your browser.">
+<link rel="icon" href="mark-small.svg" type="image/svg+xml">
 <style>
+/* The system: yellow is where rustsure speaks and nothing else; code stands on slate, on a dark page and on a light one. */
+@font-face { font-family: Words; src: url(fonts/words.woff2) format("woff2"); font-weight: 400 700; font-display: swap; }
 :root {
-  --paper: #1b2730; --sheet: #24333e; --ink: #eef3f5; --quiet: #a9bac5; --line: #3a4d5a;
-  --pen: #ffd447; --new: #bfe3c8; --new-back: #24443a; --old: #e8a79b; --old-back: #46302f;
+  --yellow: #ffd447; --slate: #17242d; --on-slate: #eef3f5; --on-slate-quiet: #a9bac5; --edge: #30434f;
+  --new: #1f4338; --old: #4a2f30;
+  --page: #0d151a; --ink: #eef3f5; --quiet: #a9bac5; --line: #30434f;
   color-scheme: dark;
+  --words: Words, "Segoe UI", system-ui, -apple-system, Roboto, Helvetica, Arial, sans-serif;
   --code: ui-monospace, SFMono-Regular, "Cascadia Mono", Consolas, "Liberation Mono", Menlo, monospace;
-  --row: 1.5rem;
+  --row: 1.6rem;
 }
-[data-theme="light"] {
-  --paper: #f7f9fa; --sheet: #ffffff; --ink: #17242d; --quiet: #455965; --line: #b4c2cb;
-  --pen: #b3240f; --new: #14532d; --new-back: #d5ecd9; --old: #7a2a1c; --old-back: #f6dcd6;
-  color-scheme: light;
-}
+[data-theme="light"] { --page: #ffffff; --ink: #17242d; --quiet: #455965; --line: #b4c2cb; color-scheme: light; }
 * { box-sizing: border-box; }
-body {
-  margin: 0; background: var(--paper); color: var(--ink);
-  font: 1.0625rem/1.55 "Segoe UI", system-ui, -apple-system, Roboto, Helvetica, Arial, sans-serif;
-}
-.page { max-width: 78rem; margin: 0 auto; padding: 1.5rem clamp(1rem, 4vw, 3rem) 4rem; }
+body { margin: 0; background: var(--page); color: var(--ink); font: 1.0625rem/1.55 var(--words); }
+.page { max-width: 78rem; margin: 0 auto; padding: 1.75rem clamp(1rem, 4vw, 3rem) 4rem; }
 a { color: inherit; text-underline-offset: .2em; }
 button { font: inherit; color: inherit; cursor: pointer; }
-:focus-visible { outline: 3px solid var(--pen); outline-offset: 3px; }
+:focus-visible { outline: 3px solid var(--ink); outline-offset: 3px; }
 
-.top { display: flex; align-items: center; gap: 1.5rem; }
-.top svg { height: 2.1rem; width: auto; display: block; fill: var(--ink); }
+.top { display: flex; align-items: center; gap: clamp(.9rem, 3vw, 1.5rem); white-space: nowrap; }
+.top svg { height: clamp(2rem, 9vw, 2.75rem); width: auto; display: block; }
 .top a:first-child { margin-right: auto; }
 .top button { background: none; border: 0; padding: .3rem 0; text-decoration: underline; text-underline-offset: .2em; }
 
-h1 { font-size: clamp(1.9rem, 4.6vw, 3.1rem); line-height: 1.12; font-weight: 650; letter-spacing: -.02em; margin: 3rem 0 .8rem; text-wrap: balance; }
+h1 { font-size: clamp(2.1rem, 5vw, 3.4rem); line-height: 1.08; font-weight: 700; letter-spacing: -.015em; margin: 3rem 0 .8rem; text-wrap: balance; }
 .lead { max-width: 40rem; margin: 0 0 2rem; color: var(--quiet); }
 
 .examples { display: flex; flex-wrap: wrap; gap: .4rem 1.4rem; margin: 0 0 1.1rem; padding: 0; list-style: none; }
 .examples button { background: none; border: 0; border-bottom: 2px solid transparent; padding: .25rem 0; color: var(--quiet); }
 .examples button:hover { color: var(--ink); }
-.examples button[aria-pressed="true"] { color: var(--ink); border-color: var(--pen); }
+.examples button[aria-pressed="true"] { color: var(--ink); border-color: var(--ink); }
 
 .desk { display: grid; grid-template-columns: minmax(0, 1fr) 20rem; column-gap: 1.75rem; }
-.bar { grid-column: 1; display: flex; align-items: end; gap: .25rem; }
-.bar button { border: 1px solid var(--line); border-bottom: 0; border-radius: .5rem .5rem 0 0; background: none; color: var(--quiet); padding: .35rem 1rem; }
-.bar button[aria-pressed="true"] { background: var(--sheet); color: var(--ink); }
-.sheet { grid-column: 1; background: var(--sheet); border: 1px solid var(--line); border-radius: 0 .5rem .5rem .5rem; overflow-x: auto; }
+.bar { grid-column: 1; display: flex; align-items: end; }
+.bar button { border: 1px solid transparent; border-bottom: 0; background: none; color: var(--quiet); padding: .4rem 1.1rem; }
+.bar button[aria-pressed="true"] { background: var(--slate); border-color: var(--edge); color: var(--on-slate); }
+.sheet { grid-column: 1; background: var(--slate); color: var(--on-slate); border: 1px solid var(--edge); overflow-x: auto; }
 .sheet:focus-within { outline: 2px solid var(--quiet); outline-offset: -1px; }
 .lines { position: relative; min-width: 100%; width: max-content; padding: 1rem 0; }
 .lines pre, .lines textarea { margin: 0; font: .9375rem/var(--row) var(--code); tab-size: 4; white-space: pre; letter-spacing: 0; }
 .lines pre { min-height: 12rem; }
 .lines pre span { display: block; min-height: var(--row); padding: 0 1.5rem 0 3.6rem; position: relative; }
-.lines pre span::before { content: attr(data-n); position: absolute; left: 0; width: 2.6rem; text-align: right; color: var(--quiet); }
-.lines .added { background: var(--new-back); color: var(--new); }
-.lines .removed { background: var(--old-back); color: var(--old); }
+.lines pre span::before { content: attr(data-n); position: absolute; left: 0; width: 2.6rem; text-align: right; color: var(--on-slate-quiet); }
+.lines .added { background: var(--new); }
+.lines .removed { background: var(--old); }
 .lines textarea {
   position: absolute; inset: 1rem 0 0 0; width: 100%; height: calc(100% - 1rem); border: 0; resize: none; overflow: hidden;
-  padding: 0 1.5rem 0 3.6rem; background: transparent; color: transparent; caret-color: var(--ink); outline: none;
+  padding: 0 1.5rem 0 3.6rem; background: transparent; color: transparent; caret-color: var(--on-slate); outline: none;
 }
-.lines textarea::selection { background: color-mix(in srgb, var(--pen) 35%, transparent); color: transparent; }
-.lines textarea::placeholder { color: var(--quiet); }
+.lines textarea::selection { background: color-mix(in srgb, var(--on-slate) 30%, transparent); color: transparent; }
+.lines textarea::placeholder { color: var(--on-slate-quiet); }
 .lines svg { position: absolute; left: 0; top: 0; overflow: visible; pointer-events: none; }
-.lines path { fill: none; stroke: var(--pen); stroke-width: 2.6; stroke-linecap: round; stroke-dasharray: 1; }
-.lines path.soft { stroke: var(--quiet); stroke-width: 1.8; }
+.lines path { fill: none; stroke: var(--yellow); stroke-width: 3.2; stroke-linecap: round; stroke-dasharray: 1; }
+.lines path.soft { stroke: var(--on-slate-quiet); stroke-width: 2; }
 .lines path.fresh { animation: draw .5s ease-out backwards; }
 @keyframes draw { from { stroke-dashoffset: 1; } }
 
 .notes { grid-column: 2; grid-row: 2; position: relative; margin: 0; padding: 0; list-style: none; }
 .notes li { position: absolute; left: 0; right: 0; font-size: .9375rem; line-height: 1.42; }
-.notes b { display: block; color: var(--pen); font-weight: 650; }
-.notes .soft b { color: var(--quiet); }
-.notes code, .rest code { font-family: var(--code); font-size: .9em; }
+.notes b, .verdict span { background: var(--yellow); color: var(--slate); padding: .1em .4em; box-decoration-break: clone; -webkit-box-decoration-break: clone; }
+.notes b { display: table; margin-bottom: .3rem; font-weight: 600; }
+.notes .soft b { background: none; color: var(--quiet); padding: 0; }
+.notes code, .rest code { font-family: var(--code); font-size: .94em; }
 
-.verdict { margin: 1.4rem 0 0; font-size: 1.25rem; font-weight: 600; min-height: 1.9rem; }
-.verdict small { display: block; font-size: 1rem; font-weight: 400; color: var(--quiet); }
+.verdict { margin: 1.6rem 0 0; font-size: 1.35rem; font-weight: 700; min-height: 1.9rem; }
+.verdict small { display: block; margin-top: .45rem; font-size: 1rem; font-weight: 400; color: var(--quiet); }
 
 .rest { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 2rem 3.5rem; margin-top: 4rem; }
-.rest h2 { font-size: 1.35rem; line-height: 1.25; margin: 0 0 .6rem; }
+.rest h2 { font-size: 1.45rem; line-height: 1.25; margin: 0 0 .6rem; }
 .rest p { margin: 0 0 .9rem; max-width: 36rem; }
-.rest pre { margin: 0 0 1rem; padding: .8rem 1rem; background: var(--sheet); border: 1px solid var(--line); border-radius: .5rem; overflow-x: auto; font: .9rem/1.6 var(--code); }
+.rest pre { margin: 0 0 1rem; padding: .8rem 1rem; background: var(--slate); color: var(--on-slate); border: 1px solid var(--edge); overflow-x: auto; font: .9rem/1.6 var(--code); }
 
 @media (max-width: 60rem) {
   .desk { grid-template-columns: minmax(0, 1fr); }
-  .notes { grid-column: 1; grid-row: auto; margin-top: 1rem; }
-  .notes li { position: static !important; margin-bottom: .9rem; }
+  .notes { grid-column: 1; grid-row: auto; margin-top: 1.1rem; }
+  .notes li { position: static !important; margin-bottom: 1rem; }
   .rest { grid-template-columns: minmax(0, 1fr); }
   h1 { margin-top: 2rem; }
 }
@@ -93,7 +92,7 @@ h1 { font-size: clamp(1.9rem, 4.6vw, 3.1rem); line-height: 1.12; font-weight: 65
 <body>
 <div class="page">
   <header class="top">
-    <a href="https://github.com/EftodeAndreiFAF242/rustsure" aria-label="rustsure on GitHub"><svg viewBox="66 85 368 85" aria-hidden="true"><path d="M98 103.1Q99 103.7 98.8 105L96.7 116.9Q96.6 118.5 94.9 117.8Q93.2 117.3 91.6 117.3Q90.1 117.3 88.8 117.7Q85.2 118.2 83 121.7Q80.7 125.2 80.7 130.1V166.3Q80.7 167 80.3 167.4Q79.8 167.9 79.2 167.9H67.4Q66.8 167.9 66.3 167.4Q65.9 167 65.9 166.3V104.1Q65.9 103.5 66.3 103Q66.8 102.6 67.4 102.6H79.2Q79.8 102.6 80.3 103Q80.7 103.5 80.7 104.1V110Q80.7 110.5 81 110.6Q81.2 110.7 81.4 110.1Q84.8 101.8 92.6 101.8Q96.1 101.8 98 103.1ZM136.1 102.6H147.8Q148.5 102.6 148.9 103Q149.4 103.5 149.4 104.1V166.5Q149.4 167.1 148.9 167.6Q148.5 168 147.8 168H136.1Q135.4 168 135 167.6Q134.5 167.1 134.5 166.5V163.6Q134.5 163.3 134.3 163.1Q134 163 133.8 163.4Q130 168.9 121.8 168.9Q114 168.9 109.2 164.2Q104.4 159.6 104.4 149.8V104.1Q104.4 103.5 104.9 103Q105.3 102.6 106 102.6H117.8Q118.4 102.6 118.8 103Q119.3 103.5 119.3 104.1V146.6Q119.3 156.2 126.7 156.2Q130.4 156.2 132.5 153.5Q134.5 150.7 134.5 146V104.1Q134.5 103.5 135 103Q135.4 102.6 136.1 102.6ZM158 150.7V149.8Q158 149.2 158.4 148.7Q158.9 148.3 159.5 148.3H170.5Q171.2 148.3 171.6 148.7Q172 149.2 172 149.8V150.5Q172 153.5 174.4 155.6Q176.8 157.6 180.2 157.6Q183.6 157.6 185.5 155.7Q187.4 153.8 187.4 150.8Q187.4 148.3 185.7 146.6Q184.1 144.8 182.2 143.9Q180.2 143 175.2 141Q168 138.2 163.3 133.8Q158.6 129.5 158.6 120.9Q158.6 111.9 164.3 106.9Q170 101.8 179.7 101.8Q189.7 101.8 195.5 107.1Q201.4 112.4 201.4 121.4Q201.4 122 200.9 122.5Q200.5 122.9 199.8 122.9H189.1Q188.4 122.9 188 122.5Q187.5 122 187.5 121.4V120.6Q187.5 117.6 185.4 115.5Q183.3 113.5 180.1 113.5Q176.8 113.5 174.8 115.6Q172.8 117.7 172.8 120.6Q172.8 123.1 174.4 124.7Q175.9 126.4 177.8 127.4Q179.7 128.3 184.2 130.2Q189.6 132.4 193.2 134.5Q196.9 136.6 199.6 140.5Q202.4 144.4 202.4 150.2Q202.4 158.8 196.4 163.8Q190.4 168.8 180.1 168.8Q170 168.8 164 163.9Q158 159 158 150.7ZM235.8 113.1H227.9Q227.2 113.1 227.2 113.7V147.3Q227.2 151.7 228.9 153.5Q230.6 155.2 233.9 155.1H234.8Q235.4 155.1 235.9 155.5Q236.3 156 236.3 156.6V166.5Q236.3 167.1 235.9 167.6Q235.4 168 234.8 168H230.4Q221.7 168 217.3 164.8Q212.9 161.6 212.9 152.8V113.7Q212.9 113.1 212.3 113.1H207.8Q207.1 113.1 206.7 112.6Q206.2 112.2 206.2 111.6V104.1Q206.2 103.5 206.7 103Q207.1 102.6 207.8 102.6H212.3Q212.9 102.6 212.9 102V87.9Q212.9 87.2 213.4 86.8Q213.8 86.3 214.4 86.3H225.7Q226.3 86.3 226.8 86.8Q227.2 87.2 227.2 87.9V102Q227.2 102.6 227.9 102.6H235.8Q236.5 102.6 236.9 103Q237.4 103.5 237.4 104.1V111.6Q237.4 112.2 236.9 112.6Q236.5 113.1 235.8 113.1ZM243 150.7V149.8Q243 149.2 243.5 148.7Q243.9 148.3 244.5 148.3H255.6Q256.2 148.3 256.6 148.7Q257.1 149.2 257.1 149.8V150.5Q257.1 153.5 259.5 155.6Q261.8 157.6 265.3 157.6Q268.6 157.6 270.5 155.7Q272.4 153.8 272.4 150.8Q272.4 148.3 270.8 146.6Q269.1 144.8 267.2 143.9Q265.3 143 260.3 141Q253 138.2 248.3 133.8Q243.6 129.5 243.6 120.9Q243.6 111.9 249.3 106.9Q255 101.8 264.8 101.8Q274.8 101.8 280.6 107.1Q286.4 112.4 286.4 121.4Q286.4 122 286 122.5Q285.5 122.9 284.9 122.9H274.1Q273.5 122.9 273 122.5Q272.6 122 272.6 121.4V120.6Q272.6 117.6 270.5 115.5Q268.4 113.5 265.2 113.5Q261.8 113.5 259.8 115.6Q257.9 117.7 257.9 120.6Q257.9 123.1 259.4 124.7Q260.9 126.4 262.8 127.4Q264.8 128.3 269.2 130.2Q274.6 132.4 278.3 134.5Q281.9 136.6 284.7 140.5Q287.4 144.4 287.4 150.2Q287.4 158.8 281.4 163.8Q275.4 168.8 265.2 168.8Q255 168.8 249 163.9Q243 159 243 150.7ZM326.1 102.6H337.9Q338.5 102.6 339 103Q339.4 103.5 339.4 104.1V166.5Q339.4 167.1 339 167.6Q338.5 168 337.9 168H326.1Q325.5 168 325 167.6Q324.6 167.1 324.6 166.5V163.6Q324.6 163.3 324.3 163.1Q324.1 163 323.8 163.4Q320.1 168.9 311.9 168.9Q304.1 168.9 299.3 164.2Q294.5 159.6 294.5 149.8V104.1Q294.5 103.5 294.9 103Q295.4 102.6 296 102.6H307.8Q308.4 102.6 308.9 103Q309.3 103.5 309.3 104.1V146.6Q309.3 156.2 316.8 156.2Q320.5 156.2 322.5 153.5Q324.6 150.7 324.6 146V104.1Q324.6 103.5 325 103Q325.5 102.6 326.1 102.6ZM382.2 103.1Q383.2 103.7 383 105L380.9 116.9Q380.8 118.5 379.1 117.8Q377.3 117.3 375.8 117.3Q374.3 117.3 373 117.7Q369.4 118.2 367.2 121.7Q364.9 125.2 364.9 130.1V166.3Q364.9 167 364.5 167.4Q364 167.9 363.4 167.9H351.6Q351 167.9 350.5 167.4Q350.1 167 350.1 166.3V104.1Q350.1 103.5 350.5 103Q351 102.6 351.6 102.6H363.4Q364 102.6 364.5 103Q364.9 103.5 364.9 104.1V110Q364.9 110.5 365.2 110.6Q365.4 110.7 365.6 110.1Q369 101.8 376.8 101.8Q380.3 101.8 382.2 103.1ZM431.9 140.7H403.6Q403 140.7 403 141.4V147.1Q403 151.1 405.1 153.7Q407.3 156.2 410.8 156.2Q413.7 156.2 415.8 154.4Q417.9 152.5 418.6 149.6Q419 148.3 420.2 148.3L431.6 148.8Q432.3 148.8 432.7 149.2Q433.2 149.7 433 150.5Q432.1 159.4 426.5 164.2Q420.9 169 410.8 169Q400.3 169 394.2 163.5Q388.1 157.9 388.1 148.3V122.3Q388.1 113 394.2 107.3Q400.3 101.6 410.8 101.6Q421.3 101.6 427.3 107.3Q433.4 113 433.4 122.3V139.2Q433.4 139.8 433 140.3Q432.5 140.7 431.9 140.7ZM403 123.5V129.2Q403 129.9 403.6 129.9H418.1Q418.7 129.9 418.7 129.2V123.5Q418.7 119.4 416.5 116.9Q414.3 114.4 410.8 114.4Q407.3 114.4 405.1 116.9Q403 119.5 403 123.5Z"/></svg></a>
+    <a href="https://github.com/EftodeAndreiFAF242/rustsure" aria-label="rustsure on GitHub"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 292 60" aria-hidden="true"><defs><path id="b187" d="M57 0V496H165L192 405Q209 443 232 466Q255 490 286 500Q317 510 356 509V369Q301 375 266 363Q231 351 213 322Q196 292 196 243V0Z"/><path id="b200" d="M224 -12Q160 -12 123 12Q86 37 70 83Q55 130 55 195V496H194V230Q194 195 198 164Q202 133 219 116Q237 98 275 98Q325 98 348 130Q370 162 370 233V496H510V0H391L370 70Q348 34 315 11Q282 -12 224 -12Z"/><path id="b190" d="M258 -13Q202 -13 154 2Q107 17 72 45Q37 73 19 114L139 157Q148 125 183 107Q218 90 260 90Q298 90 327 104Q356 117 356 143Q356 162 338 174Q320 187 275 195L195 209Q148 218 112 236Q77 254 56 283Q36 312 36 353Q36 404 67 439Q98 474 149 491Q199 509 257 509Q327 509 387 483Q448 457 476 396L356 353Q345 380 318 394Q291 407 253 407Q213 407 191 394Q169 381 169 360Q169 342 184 332Q199 322 234 315L317 300Q376 289 414 271Q453 254 472 225Q491 197 491 152Q491 98 459 61Q428 24 375 6Q323 -13 258 -13Z"/><path id="b196" d="M249 0Q191 0 157 10Q123 21 109 50Q94 80 94 137V389H12V496H94V620H233V496H341V389H233V172Q233 136 246 125Q259 115 295 115H341V0Z"/><path id="b133" d="M296 -12Q216 -12 156 20Q96 52 63 111Q30 170 30 250Q30 329 65 387Q101 445 160 477Q220 509 291 509Q351 509 400 487Q448 464 481 424Q514 384 530 329Q545 275 540 211H167Q173 180 185 159Q198 137 215 124Q232 110 252 104Q273 98 293 98Q329 98 355 109Q381 120 396 137L509 97Q473 42 416 15Q359 -12 296 -12ZM166 298H409Q408 331 392 355Q377 378 352 391Q327 404 294 404Q265 404 238 393Q211 383 193 360Q174 338 166 298Z"/></defs><rect x="0" y="0" width="60" height="60" fill="#ffd447"/><path fill="#17242d" d="M36.41 13.95C35.63 13.82 33.37 13.30 31.74 13.18C30.11 13.06 28.32 13.09 26.61 13.25C24.90 13.41 23.16 13.69 21.48 14.15C19.81 14.60 18.11 15.21 16.57 15.99C15.03 16.76 13.53 17.70 12.25 18.77C10.97 19.84 9.79 21.09 8.88 22.41C7.98 23.72 7.26 25.21 6.81 26.67C6.36 28.13 6.17 29.69 6.19 31.19C6.22 32.70 6.45 34.25 6.96 35.70C7.47 37.15 8.25 38.62 9.24 39.90C10.23 41.18 11.51 42.39 12.91 43.39C14.32 44.38 15.96 45.23 17.66 45.88C19.36 46.53 21.24 47.00 23.11 47.28C24.97 47.56 26.93 47.62 28.85 47.56C30.78 47.49 32.74 47.28 34.64 46.89C36.54 46.50 38.48 45.96 40.27 45.23C42.07 44.50 43.84 43.59 45.39 42.53C46.94 41.46 48.40 40.20 49.57 38.85C50.74 37.50 51.73 35.97 52.42 34.42C53.11 32.88 53.54 31.21 53.71 29.60C53.88 27.98 53.77 26.26 53.46 24.73C53.15 23.21 52.11 21.17 51.85 20.45A2.39 2.39 0 0 0 47.36 22.10C47.57 22.70 48.42 24.55 48.64 25.70C48.87 26.85 48.85 27.91 48.70 29.00C48.55 30.09 48.25 31.19 47.73 32.25C47.22 33.30 46.51 34.36 45.61 35.32C44.72 36.28 43.61 37.22 42.38 38.01C41.15 38.79 39.71 39.50 38.25 40.05C36.78 40.60 35.16 41.02 33.57 41.30C31.98 41.58 30.31 41.72 28.72 41.74C27.13 41.75 25.50 41.64 24.02 41.40C22.53 41.16 21.06 40.78 19.79 40.30C18.51 39.82 17.33 39.18 16.35 38.50C15.38 37.82 14.58 37.03 13.95 36.23C13.33 35.44 12.90 34.58 12.60 33.73C12.31 32.87 12.18 31.98 12.17 31.09C12.15 30.21 12.25 29.31 12.52 28.43C12.79 27.55 13.20 26.66 13.79 25.81C14.39 24.97 15.16 24.12 16.06 23.37C16.97 22.62 18.07 21.91 19.24 21.33C20.40 20.76 21.72 20.27 23.05 19.92C24.37 19.56 25.80 19.33 27.17 19.20C28.55 19.07 29.92 19.03 31.30 19.14C32.67 19.25 34.74 19.72 35.43 19.84A2.99 2.99 0 0 0 36.41 13.95Z"/><rect x="18.99" y="26.82" width="21.23" height="5.82" fill="#17242d"/><g fill="currentColor" transform="translate(76.0 44.0) scale(0.054 -0.054)"><use href="#b187" x="0"/><use href="#b200" x="369"/><use href="#b190" x="920"/><use href="#b196" x="1411"/><use href="#b190" x="1770"/><use href="#b200" x="2262"/><use href="#b187" x="2812"/><use href="#b133" x="3156"/></g></svg></a>
     <a href="https://github.com/EftodeAndreiFAF242/rustsure">GitHub</a>
     <button type="button" id="theme">Light mode</button>
   </header>
@@ -126,6 +125,9 @@ h1 { font-size: clamp(1.9rem, 4.6vw, 3.1rem); line-height: 1.12; font-weight: 65
       </div>
       <div>
         <h2>Use it in your project</h2>
+        <p>In your terminal:</p>
+        <pre>cargo install --locked --git https://github.com/EftodeAndreiFAF242/rustsure rustsure
+rustsure audit --base HEAD~20</pre>
         <p>In Claude Code:</p>
         <pre>claude plugin marketplace add EftodeAndreiFAF242/rustsure
 claude plugin install rustsure@rustsure</pre>
