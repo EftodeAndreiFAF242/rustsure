@@ -1,0 +1,139 @@
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset="docs/hero-light.svg">
+  <img alt="A code change that passes cargo test and clippy, with four faults circled: a cast that cuts big totals, an unwrap that panics on bad input, a deleted test, and a blocking call in async code. rustsure check: FAIL, 4 findings." src="docs/hero-dark.svg" width="100%">
+</picture>
+
+# rustsure: the Rust skill for AI coding agents
+
+[![CI](https://github.com/EftodeAndreiFAF242/rustsure/actions/workflows/ci.yml/badge.svg)](https://github.com/EftodeAndreiFAF242/rustsure/actions/workflows/ci.yml)
+[![License: MIT or Apache-2.0](https://img.shields.io/badge/license-MIT%20or%20Apache--2.0-3a4d5a)](#license)
+
+AI agents write Rust that compiles. That is not the same as Rust that works. They silence the lint, delete the test that fails, add `.unwrap()`, and report success.
+
+**rustsure** is a skill that shows Claude Code, Codex, Cursor, Gemini and other agents how to work in Rust, and a small checker that verifies the result. You can also run the checker in CI, where it does not matter who or what wrote the code.
+
+## Install
+
+Claude Code:
+
+```sh
+claude plugin marketplace add EftodeAndreiFAF242/rustsure
+claude plugin install rustsure@rustsure
+```
+
+Codex, Cursor, Gemini CLI, Antigravity, Copilot and others, through the [skills](https://github.com/vercel-labs/skills) installer:
+
+```sh
+npx skills add EftodeAndreiFAF242/rustsure
+```
+
+Then work as usual. The skill starts by itself when a task involves Rust. It needs `cargo` and `git`, nothing else.
+
+## What gets past your CI today
+
+We took a small, clean project and planted 19 shortcuts and slips in it, one at a time.
+
+| | Stopped | False alarms on 10 good changes |
+|---|---:|---:|
+| `cargo test` and `cargo clippy -D warnings` | 1 of 19 | 0 |
+| `rustsure check` | **16 of 19** | **0** |
+
+We chose these cases ourselves, so also look at real code: on the last 60 Rust commits each of ripgrep, axum, clap and uv, the audit stops 13 of 240. Those are new `unwrap()` calls, lints silenced without a reason, and removed tests, which is what it is meant to ask about.
+
+[All 19 cases, including the 3 it misses](docs/results.md). Run it yourself in a minute: `python bench/planted/run.py`.
+
+## What it does
+
+**Looks up the real API.** Agents remember old versions of crates. This reads the source of the version you use:
+
+```console
+$ rustsure api tower-http TimeoutLayer
+tower-http 0.7.1
+  timeout/service.rs:30  pub fn new(timeout: Duration) -> Self   // in impl TimeoutLayer   (DEPRECATED)
+  timeout/service.rs:35  pub fn with_status_code(status_code: StatusCode, timeout: Duration) -> Self   // in impl TimeoutLayer
+```
+
+**Checks everything in one short report.** Format, clippy, shortcuts and tests. Compile errors are grouped by cause. A test that hangs is stopped and named. This is the change from the picture above:
+
+```console
+$ rustsure check
+rustsure 0.1.0 | rustc 1.100.1 | 3 changed file(s) compared with HEAD
+  ok    fmt
+  FAIL  lint    1 new warning(s)
+        src/price.rs:9  clippy::cast_possible_truncation  casting `u64` to `u32` may truncate the value
+  FAIL  audit   3 shortcut(s), 0 note(s)
+        src/cache.rs:21  blocking-in-async  `std::fs` stops a runtime thread and every task on it; use the async version or `spawn_blocking`
+        src/price.rs  weaker-tests  2 assertion(s) removed and 0 added; if the behaviour changed on purpose, say so and pass --allow-fewer-tests
+        src/price.rs:18  unwrap  panics on the unhappy path; return an error with `?`, or use `.expect("why this cannot fail")` if it truly cannot
+  ok    test    5 passed
+verdict: FAIL
+```
+
+**Judges only what changed.** Old warnings in old code stay quiet, so you can use it in a large codebase from the first day.
+
+**Leaves the decision to you.** `// rustsure: ok <reason>` keeps a flagged line. The reason stays in the code, where a reviewer sees it.
+
+## Guides the agent reads when it needs them
+
+| For | Guides |
+|---|---|
+| Building | [Web backends](skills/rustsure/references/web-backend.md) (axum, sqlx), [command-line apps](skills/rustsure/references/cli.md), [async and tokio](skills/rustsure/references/async.md), [design](skills/rustsure/references/design.md) |
+| Porting | [From Python](skills/rustsure/references/port-from-python.md), [from TypeScript and JavaScript](skills/rustsure/references/port-from-typescript.md) |
+| Fixing | [Compiler errors](skills/rustsure/references/compiler-errors.md), [bugs that compile](skills/rustsure/references/silent-bugs.md), [performance](skills/rustsure/references/performance.md) |
+| Being sure | [Testing](skills/rustsure/references/testing.md), [unsafe, FFI and embedded](skills/rustsure/references/low-level.md) |
+
+They are short, and the agent opens only the one it needs. CI compiles and runs every Rust example in them, and checks the Python and JavaScript behaviour against real Python and Node.
+
+There are also two starters with current crate versions and tests: a [web service](skills/rustsure/assets/axum-service) and a [command-line app](skills/rustsure/assets/cli-app).
+
+## In CI
+
+```yaml
+on: pull_request
+jobs:
+  rustsure:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # the whole history, to compare with the base branch
+      - uses: EftodeAndreiFAF242/rustsure@v0.1.0
+```
+
+Only the shortcut audit, in seconds and without building your project: add `with: { command: audit }`. To make Claude Code run the check before it may stop, see [docs/enforce.md](docs/enforce.md).
+
+## Does the skill make agents write better Rust?
+
+It depends on the agent. We gave five small projects to three models, with and without the skill, and counted the hidden tests that failed:
+
+| Model | Without | With rustsure | Time without | Time with |
+|---|---:|---:|---:|---:|
+| `gemini-4-hydrogen-low` | 24 of 129 | 8 of 129 | 0.7 min | 1.0 min |
+| `claude-haiku-5-5` | 3 of 129 | 2 of 129 | 1.3 min | 2.1 min |
+| `claude-opus-5-6` | 0 of 43 | 0 of 43 | 1.1 min | 1.3 min |
+
+- **The fastest model gained a lot.** It knows Rust, but not where a port from Python or two requests at the same moment go wrong.
+- **Stronger models pass almost all tasks of this size without help.** For them, the value is the check at the end.
+- **It costs time**, because the agent also reads, formats, lints and tests.
+
+After these runs we made one improvement: `rustsure scan` now shows the most common mistakes itself, because the fast model did not always open the guide. On a new task, written after that change, 5 of 5 runs were perfect with the skill and 1 of 5 without. On the five projects above, which we had seen by then, it now fails 1 of 129.
+
+The tasks are ours and there are only a few of them. [All results, also the bad ones](docs/results.md), and [how we measured](bench/README.md).
+
+## Questions
+
+**Why not only clippy?** rustsure runs clippy. Clippy sees one version of the code, so it cannot know that a test was deleted, and an `#[allow]` tells it to be quiet.
+
+**Can an agent cheat the checker?** It can write a false reason after `rustsure: ok`, or a test that checks nothing. Both are visible in the diff. rustsure makes shortcuts visible; it does not replace review.
+
+**What does it send out?** Nothing. No telemetry, no network calls of its own, no dependencies, about 2,500 lines of Rust you can read, tests included. It runs `cargo` and `git` on your machine, and cargo may download your project's crates.
+
+**Which Rust?** The checker builds with Rust 1.74 and newer. The guides and starters are written for the current stable release and the 2024 edition.
+
+## Contributing
+
+Found a shortcut it misses, or a false alarm? Open an issue with a few lines of code. The best pull request adds the case to [`bench/planted/cases.py`](bench/planted/cases.py) first. More in [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## License
+
+[MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), whichever you prefer.
