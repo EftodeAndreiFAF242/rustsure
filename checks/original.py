@@ -32,16 +32,22 @@ export const whole = (n: number) => Math.round(n);
 export const order = (ids: number[]) => ids.sort();
 export const cents = (a: number, rate: number) => Math.round(a * rate) / 100;
 export const parse = (s: string) => parseInt(s, 10);
+export const sums = (list: [string, number][]) => {
+  const all: Record<string, number> = {};
+  for (const [key, n] of list) all[key] = (all[key] ?? 0) + n;
+  return Object.keys(all).join();
+};
 export const size = (s: string | null) => s!.length;
 export const wipe = (path: string) => console.log("wiped", path);
 '''
 TYPESCRIPT_CALLS = '''
-import { cents, parse, whole, order, size, wipe } from "../../legacy/old.ts";
+import { cents, parse, sums, whole, order, size, wipe } from "../../legacy/old.ts";
 show("whole", whole, 3.2, 8.5);
 show("both", (a, b = 2) => a + b, 1, 5);
 show("one", n => n, 4, 6);
 show("cents", cents, 80.5, 7.5);
 show("parse", parse, "10");
+show("sums", sums, [["b", 1], ["a", 2], ["c", 3]]);
 show("order", order, [1, 2, 10]);
 show("size", size, "abc");
 show("size", size, null);
@@ -50,7 +56,8 @@ once("wipe", wipe, "/tmp/x");
 TYPESCRIPT_TRAPS = ["whole(-2.5) => -2", "whole(NaN) => NaN", "size('') => 0", "order([ 1, 2, 10 ]) => [ 1, 10, 2 ]",
                     "order([]) => []", "size('👍🏽abc') => 7", "size(null) => error TypeError",
                     "cents(2.5, 5) => 0.13", "parse('12px') => 12", "parse('- 5') => NaN",
-                    "whole(8.5) => 9", "both(1, 5) => 6", "one(6) => 6"]
+                    "whole(8.5) => 9", "both(1, 5) => 6", "one(6) => 6",
+                    "sums([ [ '10', 1 ], [ 'b', 2 ], [ '2', 3 ] ]) => '2,10,b'"]
 
 
 def run(name, original, calls, traps, command, keep=True):

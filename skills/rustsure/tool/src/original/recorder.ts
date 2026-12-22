@@ -68,7 +68,16 @@ function similar(value: any, others: any[]): any[] {
   if (typeof value === "number") return [-value, -value - 1, 0, 0.125, -2.5, 2.675, NaN, 1234567.891, -123456.789, 999.996, value + 0.5];
   if (others.some(isNumberText)) return ["", ` ${value}\n`, `-${value}`, `+${value}`, "12px", "1_000", "1,000", "4.0", ".5", "1e3", "0x1F", "- 5"];
   if (typeof value === "string") return ["", ` ${value} `, `-${value}`, "1_000", `é${value}ß`, "it's a 2nd TEST", "4.0", "10", "👍🏽" + value];
-  if (Array.isArray(value)) return [[], [...value].reverse(), [...value, ...value.slice(0, 1)], value.slice(0, 1)];
+  if (Array.isArray(value)) {
+    const more = [[], [...value].reverse(), [...value, ...value.slice(0, 1)], value.slice(0, 1)];
+    // As keys of an object, texts that look like whole numbers come first.
+    const key = (i: number) => ["10", "b", "2", "1"][i % 4];
+    if (value.length > 1 && value.every((item) => typeof item === "string")) more.push(value.map((_, i) => key(i)));
+    if (value.length > 1 && value.every((item) => Array.isArray(item) && typeof item[0] === "string")) {
+      more.push(value.map((item, i) => [key(i), ...item.slice(1)]));
+    }
+    return more;
+  }
   if (value === null) return [undefined];
   return [];
 }
