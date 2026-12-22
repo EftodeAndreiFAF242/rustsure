@@ -3,6 +3,7 @@
 
 use crate::audit::{self, Level};
 use crate::git::{self, Diff};
+use crate::github::{self, Mark};
 use crate::json::Json;
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Read};
@@ -18,6 +19,8 @@ pub struct Options {
     pub fix: bool,
     pub allow_no_tests: bool,
     pub allow_fewer_tests: bool,
+    /// Also say it in the way that GitHub Actions shows on the changed lines.
+    pub github: bool,
     pub timeout: Duration,
     /// Passed to cargo as they are, for example `--all-features`.
     pub cargo_args: Vec<String>,
@@ -73,6 +76,15 @@ pub fn run(root: &Path, options: &Options) -> Result<ExitCode, String> {
     if options.fix {
         fix(root, options)?;
     }
+    let mut marks = Vec::new();
+    let code = verdict(stages(root, options, &mut marks)?);
+    if options.github {
+        github::print(root, &marks);
+    }
+    Ok(code)
+}
+
+fn stages(root: &Path, options: &Options, marks: &mut Vec<Mark>) -> Result<Verdict, String> {
     let diff = git::diff(root, options.base.as_deref())?;
     println!(
         "rustsure {} | {} | {} changed file(s) compared with {}",
@@ -89,7 +101,7 @@ pub fn run(root: &Path, options: &Options) -> Result<ExitCode, String> {
     if !options.fast {
         failed |= !format_stage(root)?;
     }
-    let compiles = match lint_stage(root, options, &diff)? {
+    let compiles = match lint_stage(root, options, &diff, marks)? {
         Lint::Clean => true,
         Lint::Warnings => {
             failed = true;
@@ -100,27 +112,27 @@ pub fn run(root: &Path, options: &Options) -> Result<ExitCode, String> {
             false
         }
     };
-    failed |= !audit_stage(root, options, &diff);
+    failed |= !audit_stage(root, options, &diff, marks);
 
     if !compiles {
         println!("  skip  test    it does not compile yet");
-        return Ok(verdict(Verdict::Fail));
+        return Ok(Verdict::Fail);
     }
     if options.fast {
         println!("  skip  test    --fast");
-        return Ok(verdict(if failed {
+        return Ok(if failed {
             Verdict::Fail
         } else {
             Verdict::Incomplete
-        }));
+        });
     }
-    let tests = test_stage(root, options)?;
-    Ok(verdict(match tests {
+    let tests = test_stage(root, options, marks)?;
+    Ok(match tests {
         _ if failed => Verdict::Fail,
         Tests::Failed => Verdict::Fail,
         Tests::NoneRan if !options.allow_no_tests => Verdict::Unproven,
         _ => Verdict::Pass,
-    }))
+    })
 }
 
 enum Verdict {
@@ -320,7 +332,25 @@ fn edits(message: &Json) -> Vec<Edit> {
     edits.unwrap_or_default()
 }
 
-fn lint_stage(root: &Path, options: &Options, diff: &Diff) -> Result<Lint, String> {
+impl Diagnostic {
+    fn mark(&self) -> Mark {
+        let help = self.help.iter().map(|help| format!("\nhelp: {help}"));
+        Mark {
+            blocks: true,
+            file: self.file.clone(),
+            line: self.line,
+            title: self.code.clone(),
+            text: self.message.clone() + &help.collect::<String>(),
+        }
+    }
+}
+
+fn lint_stage(
+    root: &Path,
+    options: &Options,
+    diff: &Diff,
+    marks: &mut Vec<Mark>,
+) -> Result<Lint, String> {
     let (has_clippy, out) = lint(root, options)?;
     let all = diagnostics(&String::from_utf8_lossy(&out.stdout));
     // A project can turn a lint into an error. The code compiles all the same.
@@ -332,6 +362,7 @@ fn lint_stage(root: &Path, options: &Options, diff: &Diff) -> Result<Lint, Strin
     if !errors.is_empty() {
         println!("  FAIL  lint    {} error(s)", errors.len());
         print_errors(&errors);
+        marks.extend(errors.iter().map(Diagnostic::mark));
         return Ok(Lint::Broken);
     }
     if !out.status.success() && !stopped_by_lint {
@@ -370,6 +401,7 @@ fn lint_stage(root: &Path, options: &Options, diff: &Diff) -> Result<Lint, Strin
     if new.len() > MAX_WARNINGS {
         println!("        ... {} more", new.len() - MAX_WARNINGS);
     }
+    marks.extend(new.iter().map(Diagnostic::mark));
     Ok(Lint::Warnings)
 }
 
@@ -485,16 +517,39 @@ fn print_errors(errors: &[Diagnostic]) {
     println!();
 }
 
-fn audit_stage(root: &Path, options: &Options, diff: &Diff) -> bool {
+/// The audit alone, for `rustsure audit`.
+pub fn only_audit(root: &Path, options: &Options) -> Result<ExitCode, String> {
+    let diff = git::diff(root, options.base.as_deref())?;
+    println!(
+        "{} changed file(s) compared with {}",
+        diff.changes.len(),
+        diff.base
+    );
+    let mut marks = Vec::new();
+    let ok = audit_stage(root, options, &diff, &mut marks);
+    if options.github {
+        github::print(root, &marks);
+    }
+    Ok(ExitCode::from(u8::from(!ok)))
+}
+
+fn audit_stage(root: &Path, options: &Options, diff: &Diff, marks: &mut Vec<Mark>) -> bool {
     let mut findings = audit::run(root, diff);
     if options.allow_fewer_tests {
         findings.retain(|f| f.rule != "weaker-tests");
     }
+    marks.extend(findings.iter().map(|f| Mark {
+        blocks: f.level == Level::Block,
+        file: f.path.clone(),
+        line: f.line,
+        title: f.rule.into(),
+        text: f.why.clone(),
+    }));
     print_audit(&findings)
 }
 
 /// Prints the findings; true when none of them blocks.
-pub fn print_audit(findings: &[audit::Finding]) -> bool {
+fn print_audit(findings: &[audit::Finding]) -> bool {
     let blocking = findings.iter().filter(|f| f.level == Level::Block).count();
     let notes = findings.len() - blocking;
     let status = if blocking == 0 { "ok  " } else { "FAIL" };
@@ -530,7 +585,7 @@ enum Tests {
     NoneRan,
 }
 
-fn test_stage(root: &Path, options: &Options) -> Result<Tests, String> {
+fn test_stage(root: &Path, options: &Options, marks: &mut Vec<Mark>) -> Result<Tests, String> {
     let mut command = Command::new("cargo");
     command
         .args(["test", "--workspace", "--no-fail-fast"])
@@ -570,6 +625,7 @@ fn test_stage(root: &Path, options: &Options) -> Result<Tests, String> {
     }
     println!("  FAIL  test    {passed} passed, {failures} failed{skipped}");
     let details = failure_details(&text);
+    marks.extend(details.iter().filter_map(|block| failed_test(block)));
     if details.is_empty() {
         // A crash (stack overflow, abort, segfault) leaves no summary behind.
         print_tail(&text, 20);
@@ -625,6 +681,28 @@ fn failure_details(text: &str) -> Vec<Vec<String>> {
         }
     }
     blocks
+}
+
+/// `---- a::b stdout ----`, then `thread 'a::b' (12) panicked at src/a.rs:3:5:` and the reason.
+fn failed_test(block: &[String]) -> Option<Mark> {
+    let name = block.first()?.strip_prefix("---- ")?;
+    let name = name.trim_end_matches(" ----").trim_end_matches(" stdout");
+    let at = block
+        .iter()
+        .position(|line| line.contains("panicked at "))?;
+    let place = block[at]
+        .split_once("panicked at ")?
+        .1
+        .trim_end_matches(':');
+    let mut parts = place.rsplitn(3, ':').skip(1); // the column
+    let line = parts.next()?.parse().ok()?;
+    Some(Mark {
+        blocks: true,
+        file: parts.next()?.replace('\\', "/"),
+        line,
+        title: format!("test {name} failed"),
+        text: block[at + 1..].join("\n"),
+    })
 }
 
 fn print_tail(text: &str, count: usize) {
@@ -792,6 +870,10 @@ mod tests {
         assert_eq!(d.len(), 1);
         assert_eq!(d[0].len(), 3);
         assert_eq!(d[0][2], "assertion failed");
+        let mark = failed_test(&d[0]).unwrap();
+        assert_eq!((mark.file.as_str(), mark.line), ("src/lib.rs", 3));
+        assert_eq!(mark.title, "test t::a failed");
+        assert_eq!(mark.text, "assertion failed");
     }
 
     #[test]

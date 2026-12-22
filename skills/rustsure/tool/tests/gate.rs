@@ -126,6 +126,31 @@ fn a_shortcut_fails_and_a_reason_accepts_it() {
 }
 
 #[test]
+fn github_shows_findings_on_the_lines() {
+    let p = Project::new();
+    std::fs::create_dir_all(p.0.join("backend/src")).unwrap();
+    p.write(
+        "backend/Cargo.toml",
+        "[package]\nname = \"backend\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
+    );
+    p.write("backend/src/lib.rs", "");
+    p.commit();
+    p.write(
+        "backend/src/lib.rs",
+        "pub fn first(v: &[u32]) -> u32 {\n    *v.first().unwrap()\n}\n",
+    );
+    // The path starts at the top of the repository, not at the project.
+    let mark = "\n::error file=backend/src/lib.rs,line=2,title=rustsure%3A unwrap::panics on";
+    let (code, text) = p.run(&["audit", "--github", "--dir", "backend"]);
+    assert_eq!(code, 1, "{text}");
+    has(&text, &[mark]);
+    let (_, text) = p.run(&["check", "--fast", "--github", "--dir", "backend"]);
+    has(&text, &["verdict: FAIL", mark]);
+    let (_, text) = p.run(&["audit", "--dir", "backend"]);
+    assert!(!text.contains("::error"), "{text}");
+}
+
+#[test]
 fn committed_work_is_judged_with_base() {
     let p = Project::new();
     p.git(&["branch", "start"]);
@@ -283,13 +308,14 @@ fn deleting_a_failing_test_is_noticed() {
 fn failing_and_hanging_tests_fail() {
     let p = Project::new();
     p.write("src/lib.rs", &LIB.replace("Some(2)", "Some(5)"));
-    let (code, text) = p.run(&["check"]);
+    let (code, text) = p.run(&["check", "--github"]);
     has(
         &text,
         &[
             "0 passed, 1 failed",
             "---- tests::halves stdout ----",
             "left: Some(2)",
+            "::error file=src/lib.rs,line=11,title=rustsure%3A test tests%3A%3Ahalves failed::assertion",
         ],
     );
     assert_eq!(code, 1);
