@@ -1,6 +1,6 @@
 [package]
 name = "rustsure"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.74"
 description = "Gate Rust written by AI coding agents: look up real crate APIs, run the checks, catch the shortcuts."

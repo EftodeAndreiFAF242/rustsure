@@ -1,6 +1,6 @@
 {
   "name": "rustsure",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "Makes coding agents write Rust that is proven to work: real crate APIs, one short check, no hidden shortcuts.",
   "author": { "name": "Andrei Eftode", "url": "https://github.com/EftodeAndreiFAF242" },
   "homepage": "https://github.com/EftodeAndreiFAF242/rustsure",
