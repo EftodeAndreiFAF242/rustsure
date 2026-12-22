@@ -1,20 +1,22 @@
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: light)" srcset="docs/logo-light.svg">
+    <img alt="rustsure" src="docs/logo-dark.svg" height="36">
+  </picture>
+</h1>
+
+<p>
 <picture>
   <source media="(max-width: 640px) and (prefers-color-scheme: light)" srcset="docs/hero-phone-light.svg">
   <source media="(max-width: 640px)" srcset="docs/hero-phone-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="docs/hero-light.svg">
-  <img alt="Your agent says the Rust is done. Check it. A code change that passes cargo test and default clippy, with the faults circled: a cast that cuts big totals, an unwrap that panics on bad input, a deleted test, and a blocking call in async code. rustsure check: FAIL, 4 findings." src="docs/hero-dark.svg" width="100%">
+  <img alt="Your agent says the Rust is done. Check it. A change makes big totals wrong and deletes the check that would have noticed. cargo test and Clippy see only the code after the change, and pass. rustsure sees both sides, and fails." src="docs/hero-dark.svg" width="100%">
 </picture>
+</p>
 
-# rustsure
+rustsure catches what AI agents do to make a Rust build green: **deleted tests, silenced warnings, new `unwrap()` calls** that crash on bad input. It runs in your terminal, in CI, and as a skill in Claude Code, Codex, Cursor and others.
 
-**Catches what AI agents do to make a Rust build green: deleted tests, silenced lints, new `unwrap()`s.**
-
-Clippy sees one version of your code. rustsure compares before and after, so it notices the test that is gone. It is a small checker for your terminal and your CI, and a skill that teaches Claude Code, Codex, Cursor, Gemini and [local models](docs/local-models.md) to work that way from the start.
-
-[![CI](https://github.com/EftodeAndreiFAF242/rustsure/actions/workflows/ci.yml/badge.svg)](https://github.com/EftodeAndreiFAF242/rustsure/actions/workflows/ci.yml)
-[![License: MIT or Apache-2.0](https://img.shields.io/badge/license-MIT%20or%20Apache--2.0-3a4d5a)](#license)
-
-## Try it on your last 20 commits
+## Try it
 
 ```sh
 cargo install --locked --git https://github.com/EftodeAndreiFAF242/rustsure rustsure
@@ -22,47 +24,63 @@ cd your-project
 rustsure audit --base HEAD~20
 ```
 
-`audit` reads only the changes. It builds nothing and sends nothing anywhere.
-
-`rustsure check` does the whole round on your uncommitted work: format, Clippy, shortcuts and tests, in one report. This is a longer version of the change in the picture, with long lines cut:
+This compares your files with the state 20 commits ago. It builds nothing and sends nothing. For the change in the picture it prints:
 
 ```console
-$ rustsure check
-rustsure 0.3.1 | rustc 1.100.1 | 3 changed files compared with HEAD
-  ok    fmt
-  FAIL  lint    1 new warning
-        src/price.rs:9  clippy::cast_possible_truncation  casting `u64` to `u32` may ...
-  FAIL  audit   3 shortcuts, 0 notes
-        src/cache.rs:21  blocking-in-async  `std::fs` holds up every other task on ...
-        src/price.rs  weaker-tests  2 assertions removed and 0 added; if the ...
-        src/price.rs:18  unwrap  panics when this fails; return an error with `?`, or ...
-  ok    test    5 passed
-verdict: FAIL
+$ rustsure audit
+1 changed file compared with HEAD
+  FAIL  audit   1 shortcut, 0 notes
+        src/price.rs  weaker-tests  1 assertion removed and 0 added; if the behaviour changed ...
 ```
 
-In plain words: big totals come out wrong, bad input crashes the program, two checks were deleted from the tests, and one slow file can hold up other requests. The tests that are left still pass.
+Only changed lines are judged, so old code stays quiet. To keep a flagged line, write `// rustsure: ok <reason>` on it.
 
-Only changed lines are judged, so old code stays quiet. To keep a flagged line, write `// rustsure: ok <reason>` on it. The reason stays in the code, where a reviewer sees it.
+## What it catches
 
-## What gets past your CI
+20 shortcuts and slips, planted one at a time in a small, clean project. A block means stopped, a line that runs on means that it got past. Solid yellow: only rustsure stopped it.
 
-One small, clean project, with 20 shortcuts and slips planted in it, one at a time:
+<p>
+<picture>
+  <source media="(max-width: 640px) and (prefers-color-scheme: light)" srcset="docs/cases-phone-light.svg">
+  <source media="(max-width: 640px)" srcset="docs/cases-phone-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/cases-light.svg">
+  <img alt="cargo test stops 0 of 20, Clippy with its default lints 1, Clippy with 13 stricter lints 10, rustsure check 17. Eight are stopped only by rustsure, among them the deleted test. Three get past it: an error dropped with let _, a wrong formula without a test, and a test that can not fail. Good changes stopped by mistake, of 15: 0, 0, 2 and 0." src="docs/cases-dark.svg" width="100%">
+</picture>
+</p>
 
-| | Stopped | False alarms on 15 good changes |
-|---|---:|---:|
-| `cargo test` and `cargo clippy -D warnings` | 1 of 20 | 0 |
-| the same, with 13 stricter Clippy lints | 10 of 20 | 2 |
-| `rustsure check` | **17 of 20** | **0** |
+These cases were made for this project, so `audit` also ran on 600 commits of ten well-known projects that were not used to build it:
 
-Strict lints find a lot, and are worth switching on. They do not see a deleted test, or a blocking call in async code.
+- 551 pass
+- 41 get a question that is fair in our judgement, such as a new `unwrap()` or a removed test
+- 8 are [false alarms](docs/results.md#real-commits)
 
-The planted cases were made for this project, so here is real code too. In 600 commits of ten well-known projects that were not used to build it, the audit stops 49. For 41 of them it asks a fair question, such as a new `unwrap()` or a removed test. 8 are [false alarms](docs/results.md#real-commits).
+[All results, also the bad ones](docs/results.md). To repeat the first test: `python bench/planted/run.py`.
 
-[All 20 cases, including the 3 it misses](docs/results.md). To repeat it: `python bench/planted/run.py`.
+## What it misses
 
-## In your pull requests
+It reads text, not types, so a [grouped import](https://github.com/EftodeAndreiFAF242/rustsure/issues/23) can hide a blocking call. An agent can still cheat with `.expect("ok")`, a false reason, or a test that checks nothing. rustsure makes shortcuts visible. It does not replace a review.
+
+## In your agent
+
+```sh
+# Claude Code
+claude plugin marketplace add EftodeAndreiFAF242/rustsure
+claude plugin install rustsure@rustsure
+
+# Codex, Cursor, Gemini CLI, Copilot and others
+npx skills add EftodeAndreiFAF242/rustsure
+```
+
+The agent then looks up crate APIs instead of guessing them, and runs the check before it says "done". You can [make the check a rule](docs/enforce.md), or ask for it:
+
+> Use rustsure to check my last 10 commits. Explain each finding in plain words, I don't read Rust well.
+
+Small models gain the most. In one run for each task, `gpt-oss:20b` on a laptop passed 6 of 43 hidden tests alone, 11 when told to check twice, and 31 led by `rustsure drive`, at 37 minutes a task instead of 4. No run was perfect. `claude-opus-5-6` passed all 43 with and without the skill. [All models](docs/skill.md#does-it-help)
+
+## In CI
 
 ```yaml
+# .github/workflows/rustsure.yml
 on: pull_request
 jobs:
   rustsure:
@@ -70,90 +88,26 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          fetch-depth: 0 # the whole history, to compare with the base branch
+          fetch-depth: 0 # to compare with the base branch
       - uses: EftodeAndreiFAF242/rustsure@v0.3.1
 ```
 
-The findings appear next to the changed lines. It needs no token, so it also works for pull requests from forks. For the audit alone, without building your project, add `with: { command: audit }`.
+The findings appear on the changed lines. It needs no token, so pull requests from forks work too.
 
-## With your agent
+## Commands
 
-Claude Code:
+| Command | What it does |
+|---|---|
+| `rustsure check` | format, Clippy, shortcuts and tests, in one report |
+| `rustsure audit` | only the shortcuts, without a build |
+| `rustsure api` | the real signature, in the crate version you use |
+| `rustsure original` | turns the answers of an old Python or TypeScript program [into Rust tests](docs/ports.md) |
+| `rustsure drive` | leads a [local model](docs/local-models.md) step by step: write, check, fix, review |
 
-```sh
-claude plugin marketplace add EftodeAndreiFAF242/rustsure
-claude plugin install rustsure@rustsure
-```
-
-Codex, Cursor, Gemini CLI, Copilot and others, through the [skills](https://github.com/vercel-labs/skills) installer:
-
-```sh
-npx skills add EftodeAndreiFAF242/rustsure
-```
-
-Then open a new session in a Rust project and ask, for example:
-
-> Use rustsure to check my last 10 commits. Explain each finding in plain words, I don't read Rust well.
-
-After that it starts by itself when a task involves Rust. The agent looks up [real crate APIs](skills/rustsure/SKILL.md) instead of guessing them, opens a [short guide](skills/rustsure/references) when it needs one, and runs the check before it says "done". To make Claude Code run it every time, see [docs/enforce.md](docs/enforce.md).
-
-To remove it: `claude plugin uninstall rustsure@rustsure`, or `npx skills remove rustsure`.
-
-## Port from Python or TypeScript
-
-<p>
-<picture>
-  <source media="(prefers-color-scheme: light)" srcset="docs/port-light.svg">
-  <img alt="Python: -7 // 2 is -4. Rust: -7 / 2 is -3. It compiles. Clippy is clean. The answer is wrong." src="docs/port-dark.svg" width="100%">
-</picture>
-</p>
-
-Give rustsure a few calls of the old program. It adds unusual input, runs the old program, and writes its real answers down as Rust tests:
-
-```console
-$ rustsure original
-23 answers of the original program are now tests in tests/original_behaviour.rs
-
-$ cargo test
-boxes(-7, 2) gives (-3, -1), the original gives (-4, 1)
-money(0.125) gives "0.13", the original gives "0.12"
-money(-0.5) gives "0.-50", the original gives "-0.50"
-...
-```
-
-No AI writes these tests, so they cannot repeat the agent's mistakes. A program that deletes files, sends something or uses a database is not run unless you allow it.
-
-## Does it make agents better?
-
-Fast and small models, a lot. Strong models pass tasks of this size without help. For them the value is the check at the end, above all if you can't review the Rust yourself.
-
-| Hidden tests passed, on the same five tasks | Alone | With rustsure | Minutes per task |
-|---|---:|---:|---:|
-| `gemini-4-hydrogen-low`, 3 runs | 105 of 129 | **121 of 129** | 0.7 → 1.0 |
-| `claude-haiku-5-5`, 3 runs | 126 of 129 | 127 of 129 | 1.3 → 2.1 |
-| `claude-opus-5-6`, 1 run | 43 of 43 | 43 of 43 | 1.1 → 1.3 |
-| `gpt-oss:20b` on a laptop, 1 run, with `drive` | 6 of 43 | **31 of 43** | 4 → 37 |
-
-`rustsure drive` leads a model on your own machine step by step: write, check, fix, review. Told only to check its work twice, the same model reached 11 of 43. With `drive` no run was perfect either.
-
-[All results, also the bad ones](docs/results.md), [how they were measured](bench/README.md), and [how to set up a local model](docs/local-models.md).
-
-## Questions
-
-**Why not only Clippy?** rustsure runs Clippy, and adds what needs two versions of the code: a removed test, a new `#[ignore]`, a new `#[allow]`, and old code left in peace.
-
-**Can an agent cheat it?** Yes. The easiest way is `.expect("ok")`: rustsure does not judge the message. It can also give a false reason after `rustsure: ok`, or write a test that checks nothing. All of that is visible in the diff. rustsure makes shortcuts visible, it does not replace a review.
-
-**What can it not see?** The audit reads text line by line and does not know types. A blocking call behind an import like `use std::fs::{self, File}` gets past it, and so does a wrong formula without a test.
-
-**What does it send out?** Nothing. No telemetry, no network calls of its own, no dependencies. It runs `cargo` and `git` on your machine, and cargo may download your project's crates. For a port, `rustsure original` also runs the old program with `python` or `node`.
-
-**Which Rust?** The checker builds with Rust 1.74 and newer. The guides are written for the current stable release and the 2024 edition.
+The checker is [one crate](skills/rustsure/tool) without dependencies, telemetry or network code. It needs Rust 1.74 or newer.
 
 ## Contributing
 
-Found a shortcut it misses, or a false alarm? Open an issue with a few lines of code. The best pull request adds the case to [`bench/planted/cases.py`](bench/planted/cases.py) first. More in [CONTRIBUTING.md](CONTRIBUTING.md).
+Found a shortcut it misses, or a false alarm? [Open an issue](https://github.com/EftodeAndreiFAF242/rustsure/issues/new/choose) with a few lines of code, or read [CONTRIBUTING.md](CONTRIBUTING.md).
 
-## License
-
-[MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), whichever you prefer.
+Licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).

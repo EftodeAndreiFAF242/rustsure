@@ -134,7 +134,7 @@ export CLAUDE_CODE_MAX_CONTEXT_TOKENS=65536
 
 ## Without `drive`
 
-The skill also works alone, as described in the [README](../README.md#install). For agents that do not open skills by themselves, put the steps where they are always read:
+The skill also works alone, as described in the [README](../README.md#in-your-agent). For agents that do not open skills by themselves, put the steps where they are always read:
 
 ```sh
 rustsure init
