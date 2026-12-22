@@ -30,9 +30,6 @@ serde-rs/serde 0233d417233589e5429d6235cacdb93d738d543a
 launchbadge/sqlx b509740f5f65c31547f9565ffbb69809926abdda
 starship/starship 6d0aa72f1641038027ca34a655fc4923e3dc62af
 tokio-rs/tokio 5215cd5653846f36a767c8a8e3da9801a5fc750a
-""",
-    # Chosen after the rules were final.
-    "unseen": """
 actix/actix-web a07227a446c7435349e19458c46ddc30e4df3c2c
 diesel-rs/diesel e1bc9e66b8cb58330ebdb24eea61a599ca5b2506
 sharkdp/fd d5e53849ce96ee1dd8a9a8daa50942bc820d7811
@@ -43,6 +40,29 @@ rayon-rs/rayon 599425d4a4c64714632817f48496dbc53f656a90
 rust-lang/regex fde4946d4a3cb367338a21493ec91ec7106a12b4
 tokio-rs/tracing 99fd592c547612414a2d639fc4b4f91ffbeebf6a
 ajeetdsouza/zoxide 155acd3c836306a662b02983e4b77bcfe3a5e9dd
+crossbeam-rs/crossbeam 2a23da62714c3cc5a068941ca6cf7e5a73a1d03b
+hyperium/tonic 9d73170f22c7f4060d1f0011aa154887346a6d65
+tokio-rs/prost 894f4a7f9c41f1afb8455fb6e521c067815f608d
+tokio-rs/mio b6b7167781c1e6627d68896793782ed19d4064fe
+image-rs/image e70e9fe5073f4b298a33b72993847241a8eaaca6
+sharkdp/hyperfine c5161524980522320c7d3425e714cc0965a869a5
+rust-random/rand 173fb5e2d7fa265bd85ea63a4c49126328c4f640
+GitoxideLabs/gitoxide ca495a31e0f6bfbe76c3c31666058513c972d248
+gitui-org/gitui d7214eccb3cac52ce3f8d9ca18f218671821eeee
+eza-community/eza 471bfbc7b03cbac8c738e8d9050edb06ee79132a
+""",
+    # Chosen after the rules were final.
+    "unseen": """
+hyperium/h2 39a3c7c3fc511db2a402f9c93a4b1877c3cf8933
+hyperium/http fcb93d90bb82a587d149be255465afbed2f41897
+tokio-rs/bytes 67edc2b999d669eb4f471aff576e213dbcb58871
+chronotope/chrono e7742ad343abc486d11655b2b8e1a6520e6e82ec
+PyO3/pyo3 e32623c88aca68013e641ea47f052f3b8a9463fe
+SeaQL/sea-orm 84f933dc2e5fd191f0553b19d4f341d295783799
+dani-garcia/vaultwarden d0eb00028fce1b399513b56442b0fcbb8b090b8d
+atuinsh/atuin 26281e945c184d96b7b1f96a70518b7712f91943
+dandavison/delta 9e52d03fb020f3f64f59116caa85f03d40c7e354
+jj-vcs/jj 49e88bbe593855a270047b6aa50df76b8e5f11ac
 """,
     # The four that we measured first, for version 0.1.
     "first": """
@@ -74,6 +94,7 @@ def download(name, head):
         git(folder, "init", "-q")
         # Other line endings on the disk would make whole files look new.
         git(folder, "config", "core.autocrlf", "false")
+        git(folder, "config", "core.longpaths", "true")  # for Windows
         git(folder, "remote", "add", "origin", f"https://github.com/{name}")
     git(folder, "fetch", "-q", "--depth", "400", "origin", head)
     return folder
