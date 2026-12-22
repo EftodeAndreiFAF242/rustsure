@@ -155,6 +155,11 @@ The first four are ripgrep, axum, clap and uv. In the next ten (bat, helix, hype
 | tracing | 7 of 60 |
 | zoxide | 4 of 60 |
 
-We read these 49 as well. In our judgement 42 ask a fair question: a new `unwrap()`, `unsafe` or `#[allow]` without a reason, or tests that were removed. The authors may have had good reasons; rustsure wants them in the code. **Seven are mistakes of rustsure**: helpers for fuzzing and for doc tests that it takes for product code, explanations that it does not recognise, and code that a macro writes. That is about 1 in 80 commits. They are left as they are in this version, so that the number stays a fair one.
+We read these 49 as well. In our judgement 33 ask a fair question: a new `unwrap()`, `unsafe` or `#[allow]` without a reason, or tests that were removed. The authors may have had good reasons; rustsure wants them in the code. **Sixteen are mistakes of rustsure**, about 1 in 35 commits:
+
+- In 9 commits the `unwrap()` was there before, and the author only edited its line.
+- In 7 commits it takes helpers for fuzzing or doc tests for product code, does not recognise an explanation, or judges code that a macro writes.
+
+They are left as they are in version 0.3.0, so that the number stays a fair one. (This page first said 42 and 7. We had counted the 9 edited lines as new.)
 
 Repeat it with `python bench/commits.py unseen -v`. The commits are fixed, so the answer is always the same.
