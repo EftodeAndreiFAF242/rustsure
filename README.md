@@ -91,7 +91,7 @@ tower-http 0.7.1
 
 ```console
 $ rustsure check
-rustsure 0.1.0 | rustc 1.100.1 | 3 changed file(s) compared with HEAD
+rustsure 0.2.0 | rustc 1.100.1 | 3 changed file(s) compared with HEAD
   ok    fmt
   FAIL  lint    1 new warning(s)
         src/price.rs:9  clippy::cast_possible_truncation  casting `u64` to `u32` may truncate the value
@@ -131,7 +131,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0 # the whole history, to compare with the base branch
-      - uses: EftodeAndreiFAF242/rustsure@v0.1.0
+      - uses: EftodeAndreiFAF242/rustsure@v0.2.0
 ```
 
 Only the shortcut audit, in seconds and without building your project: add `with: { command: audit }`. To make Claude Code run the check before it may stop, see [docs/enforce.md](docs/enforce.md).

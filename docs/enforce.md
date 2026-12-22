@@ -9,7 +9,7 @@ Use the GitHub Action from the [README](../README.md#in-ci) and mark the job as 
 On other CI systems:
 
 ```sh
-git clone --depth 1 --branch v0.1.0 https://github.com/EftodeAndreiFAF242/rustsure /tmp/rustsure
+git clone --depth 1 --branch v0.2.0 https://github.com/EftodeAndreiFAF242/rustsure /tmp/rustsure
 cargo run -q --release --manifest-path /tmp/rustsure/skills/rustsure/tool/Cargo.toml -- check --base origin/main
 ```
 
