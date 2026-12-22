@@ -132,34 +132,46 @@ The five final tasks once more with the new version. We had seen these tasks whe
 
 ## Real commits
 
-`rustsure audit` on each of the last 60 commits that touch Rust code, in 24 well-known projects:
+`rustsure audit` on each of the last 60 commits that touch Rust code, in 44 well-known projects. A stop is not always a mistake: many of these commits do add an `unwrap()` without a reason, or remove a test. So we read the stops.
 
-| Projects | Version 0.2.1 | Version 0.3.0 |
-|---|---:|---:|
-| The four that we measured first | 12 of 240 (5%) | 8 of 240 (3%) |
-| Ten more, used to find the false alarms | 84 of 600 (14%) | 56 of 600 (9%) |
-| Another ten, chosen after the rules were final | 58 of 557 (10%) | 49 of 557 (9%) |
-
-The first four are ripgrep, axum, clap and uv. In the next ten (bat, helix, hyper, nushell, reqwest, rustls, serde, sqlx, starship and tokio) we read every stop and corrected what was wrong, so the smaller number there proves little. The last ten were not looked at before the rules were final:
+The number that counts comes from ten projects that we had not looked at before the rules were final:
 
 | Project | Stopped |
 |---|---:|
-| actix-web | 5 of 60 |
-| diesel | 4 of 60 |
-| fd | 5 of 60 |
-| just | 10 of 60 |
-| nextest | 1 of 60 |
-| ratatui | 4 of 60 |
-| rayon | 0 of 17 |
-| regex | 9 of 60 |
-| tracing | 7 of 60 |
-| zoxide | 4 of 60 |
+| h2 | 2 of 60 |
+| http | 1 of 60 |
+| bytes | 2 of 60 |
+| chrono | 6 of 60 |
+| pyo3 | 10 of 60 |
+| sea-orm | 7 of 60 |
+| vaultwarden | 5 of 60 |
+| atuin | 9 of 60 |
+| delta | 6 of 60 |
+| jj | 1 of 60 |
+| **All** | **49 of 600 (8%)** |
 
-We read these 49 as well. In our judgement 33 ask a fair question: a new `unwrap()`, `unsafe` or `#[allow]` without a reason, or tests that were removed. The authors may have had good reasons; rustsure wants them in the code. **Sixteen are mistakes of rustsure**, about 1 in 35 commits:
+In our judgement 41 of the 49 ask a fair question: a new `unwrap()`, `unsafe` or `#[allow]` without a reason, or tests that were removed. The authors may have had good reasons; rustsure wants them in the code. **Eight are mistakes of rustsure**, about 1 in 75 commits:
 
-- In 9 commits the `unwrap()` was there before, and the author only edited its line.
-- In 7 commits it takes helpers for fuzzing or doc tests for product code, does not recognise an explanation, or judges code that a macro writes.
+- An explanation next to the line that it does not recognise (chrono `ebc808e`, pyo3 `714d286`)
+- Test code in a file that does not look like one (atuin `5724631`, sea-orm `d782b3e` and `22f6400`)
+- Code that a program wrote (chrono `6a85301`)
+- `io::stdin().is_terminal()` in async code, which does not block (atuin `d6c56aa`)
+- A regular expression that is written in the code, over several lines (delta `f8c55e2`)
 
-They are left as they are in version 0.3.0, so that the number stays a fair one. (This page first said 42 and 7. We had counted the 9 edited lines as new.)
+They are left as they are, so that the number stays a fair one.
+
+### How it got there
+
+We did this three times. Each time we chose ten new projects, measured, read every stop, and only then corrected the rules:
+
+| Projects | Rules at that time | Stopped | Our mistakes | Same projects now |
+|---|---|---:|---:|---:|
+| actix-web, diesel, fd, just, nextest, ratatui, rayon, regex, tracing, zoxide | 0.3.0 | 49 of 557 (9%) | 16 | 33 of 557 (6%) |
+| crossbeam, tonic, prost, mio, image, hyperfine, rand, gitoxide, gitui, eza | between the two | 63 of 541 (12%) | 22 | 46 of 541 (9%) |
+| the ten above | now | 49 of 600 (8%) | 8 | |
+
+The last column proves little, because the rules were corrected with these projects. The same is true for ten others that we used before (bat, helix, hyper, nushell, reqwest, rustls, serde, sqlx, starship, tokio: 52 of 600 (9%)) and for the first four (ripgrep, axum, clap, uv: 6 of 240 (2%)).
+
+Two corrections. This page once said that version 0.3.0 made 7 mistakes in the first row. It was 16: in 9 commits the `unwrap()` was there before, and the author only edited its line. And after we had read the last ten projects we found an error in the new rule, which let some copied lines pass. The numbers here are measured again without it; the last ten projects gave the same 49 commits.
 
 Repeat it with `python bench/commits.py unseen -v`. The commits are fixed, so the answer is always the same.
