@@ -62,6 +62,8 @@ The rules, written down before the first of these runs:
 - Every run counts, also a bad one. Only a run that never started is repeated, for example because the model server was down.
 - Two things that are not perfect: before this work we looked at one run of another model on `final/payroll-python`, and while writing the test generator we looked at the function signatures of the two ports in `final/`. We did not open their hidden tests for it, but the same author wrote them.
 
+The runs are in `local.jsonl`. In the error texts we replaced the path of the home folder; everything else is as the script wrote it. One is missing: `later/web-codes` with `drive` was stopped after 20 minutes, because the computer ran low on memory. It is not counted as a zero and not as a success; [the results](../docs/results.md#a-model-on-a-laptop-alone-and-with-drive) name it.
+
 The model sees nothing of the machine: it gets an empty home folder, and a list of the shell commands that it may run.
 
 ## What to keep in mind
