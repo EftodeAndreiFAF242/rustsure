@@ -258,3 +258,18 @@ fn api_and_scan_describe_the_project() {
     has(&text, &["demo 0.1.0  edition 2021", "about 1 tests"]);
     assert_eq!(code, 0);
 }
+
+#[test]
+fn init_writes_the_steps_once() {
+    let p = Project::new();
+    p.write("AGENTS.md", "# House rules\n");
+    for word in ["wrote the steps", "is up to date"] {
+        let (code, out) = p.run(&["init"]);
+        assert!(code == 0 && out.contains(word), "{out}");
+    }
+    let text = std::fs::read_to_string(p.0.join("AGENTS.md")).unwrap();
+    assert!(
+        text.starts_with("# House rules\n") && text.contains(" check`"),
+        "{text}"
+    );
+}
