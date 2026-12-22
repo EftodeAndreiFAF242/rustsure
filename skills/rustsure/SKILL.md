@@ -29,6 +29,7 @@ Run it from the user's project. Below it is written as `rustsure`. The first run
 | `rustsure api <crate> <name>` | Before you call something you are not certain about. Shows the real signature in the version this project uses, and marks deprecated items |
 | `rustsure check --fast` | After each small piece: compile errors grouped by cause, new lints, shortcuts |
 | `rustsure check` | To run the tests, and before you say it is done. Unlike `cargo test`, it stops a test that hangs and names it |
+| `rustsure original` | In a port from Python or TypeScript, before you write the bodies: calls the old functions, also with unusual input, and turns the real answers into Rust tests |
 | `rustsure check --base main` | When the work is already committed |
 
 If the skill folder is read-only, set `CARGO_TARGET_DIR` to a temp folder for this command. If the project's `.cargo/config.toml` sets a build target, add `--target` with the host triple before `--`. If the tool cannot run at all, run `cargo fmt --check`, `cargo clippy --all-targets` and `cargo test` yourself.
@@ -57,7 +58,7 @@ The starters compile, pass their tests and use current crate versions. For a new
 
 1. **Open the guide for the task** (table above) before you write code. It lists the places where a careful agent still goes wrong, and the tests you write yourself will not reveal them: they repeat your own assumption.
 2. **Look at the project.** Run `rustsure scan`. Match the style and the crates that are already there.
-3. **Pin down the behaviour.** List the inputs that could go wrong: empty, huge, negative, non-ASCII, duplicate, concurrent, missing. When porting, run the original and record what it really does.
+3. **Pin down the behaviour.** List the inputs that could go wrong: empty, huge, negative, non-ASCII, duplicate, concurrent, missing. When porting, let `rustsure original` record what the old program really does.
 4. **Decide the data before the code.** For each main value: who owns it, who only looks at it, what can fail. Write the types and signatures, then the bodies.
 5. **Build in small pieces** and run `check --fast` after each. Ten errors from one piece are readable; two hundred are not.
 6. **Prove it.** Write tests for the list from step 3, not only the happy path. Check that a new test can fail.

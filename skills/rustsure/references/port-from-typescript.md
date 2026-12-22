@@ -14,8 +14,8 @@ The types help, but they are promises, not checks: values from JSON, `any` and `
 
 ## Order of work
 
-1. Run the original and save inputs with outputs, edges included. If there is a test suite, port it first.
-2. Turn the interfaces into structs and the unions into enums. Decide at every `?` and `| null` what missing means.
+1. Turn the interfaces into structs and the unions into enums. Decide at every `?` and `| null` what missing means. Write the signatures, with `todo!()` as the body.
+2. **Ask the original.** `rustsure original` writes a short script. Add calls that hit every branch, and run it again. It adds unusual input by itself (negative, empty, `NaN`, emoji) and turns the answers into `tests/original_behaviour.rs`. If there is a test suite, port it as well.
 3. Port leaf functions first and compare after each one.
 4. Compare both versions on random input (see `testing.md`).
 5. List the differences you leave in, and why.

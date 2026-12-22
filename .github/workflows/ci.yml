@@ -46,6 +46,7 @@ jobs:
       - run: cargo test --doc --manifest-path checks/Cargo.toml
       - run: python3 checks/facts.py
       - run: node checks/facts.mjs
+      - run: python3 checks/original.py
       - run: python3 checks/skill.py
 
   starters:

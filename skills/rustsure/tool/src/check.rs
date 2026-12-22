@@ -7,13 +7,15 @@ use crate::json::Json;
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
-use std::process::{Child, Command, ExitCode, Stdio};
+use std::process::{Child, Command, ExitCode, Output, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 pub struct Options {
     pub base: Option<String>,
     pub fast: bool,
+    /// Apply the corrections that Clippy is sure of.
+    pub fix: bool,
     pub allow_no_tests: bool,
     pub allow_fewer_tests: bool,
     pub timeout: Duration,
@@ -63,9 +65,14 @@ struct Diagnostic {
     line: usize,
     end: usize,
     rendered: String,
+    help: Option<String>,
+    edits: Vec<Edit>,
 }
 
 pub fn run(root: &Path, options: &Options) -> Result<ExitCode, String> {
+    if options.fix {
+        fix(root, options)?;
+    }
     let diff = git::diff(root, options.base.as_deref())?;
     println!(
         "rustsure {} | {} | {} changed file(s) compared with {}",
@@ -174,7 +181,8 @@ enum Lint {
     Broken,
 }
 
-fn lint_stage(root: &Path, options: &Options, diff: &Diff) -> Result<Lint, String> {
+/// Runs Clippy, or the compiler if there is no Clippy. True if it is there.
+fn lint(root: &Path, options: &Options) -> Result<(bool, Output), String> {
     let has_clippy = Command::new("cargo")
         .args(["clippy", "--version"])
         .current_dir(root)
@@ -195,6 +203,125 @@ fn lint_stage(root: &Path, options: &Options, diff: &Diff) -> Result<Lint, Strin
     let out = command
         .output()
         .map_err(|e| format!("could not run cargo: {e}"))?;
+    Ok((has_clippy, out))
+}
+
+pub fn format(root: &Path) -> Result<(), String> {
+    let done = Command::new("cargo")
+        .args(["fmt", "--all"])
+        .current_dir(root)
+        .output();
+    done.map(|_| ())
+        .map_err(|e| format!("could not run cargo fmt: {e}"))
+}
+
+pub fn formatted(root: &Path) -> bool {
+    Command::new("cargo")
+        .args(["fmt", "--all", "--check"])
+        .current_dir(root)
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+/// Applies the corrections that Clippy marks as safe, only on changed lines.
+/// One can lead to the next, for example an import that is no longer used.
+pub fn fix(root: &Path, options: &Options) -> Result<(), String> {
+    let tidy = formatted(root);
+    let mut count = 0;
+    for _ in 0..4 {
+        let diff = git::diff(root, options.base.as_deref())?;
+        let (_, out) = lint(root, options)?;
+        let mut found = diagnostics(&String::from_utf8_lossy(&out.stdout));
+        if found
+            .iter()
+            .any(|d| d.is_error && !d.code.starts_with("clippy::"))
+        {
+            break; // it does not compile, so nothing is certain
+        }
+        found.retain(|d| is_new(&diff, d));
+        let edits: Vec<&[Edit]> = found.iter().map(|d| &*d.edits).collect();
+        let applied = apply(root, &edits)?;
+        count += applied;
+        if applied == 0 {
+            break;
+        }
+    }
+    if count > 0 {
+        if tidy {
+            format(root)?;
+        }
+        println!("  fixed lint    {count} warning(s), the way Clippy suggests");
+    }
+    Ok(())
+}
+
+/// A piece of a file, from byte to byte, and what comes in its place.
+#[derive(Clone, PartialEq, Debug)]
+struct Edit {
+    file: String,
+    start: usize,
+    end: usize,
+    text: String,
+}
+
+/// Every group is applied as a whole, or not at all if it touches another one.
+fn apply(root: &Path, groups: &[&[Edit]]) -> Result<usize, String> {
+    let mut chosen: Vec<&Edit> = Vec::new();
+    let mut count = 0;
+    for group in groups.iter().filter(|group| !group.is_empty()) {
+        let touches = |a: &Edit, b: &Edit| a.file == b.file && a.start <= b.end && b.start <= a.end;
+        if !group.iter().any(|a| chosen.iter().any(|b| touches(a, b))) {
+            chosen.extend(group.iter());
+            count += 1;
+        }
+    }
+    // From the end to the start, so that the positions before stay right.
+    chosen.sort_by_key(|edit| std::cmp::Reverse(edit.start));
+    let files: BTreeSet<&str> = chosen.iter().map(|edit| edit.file.as_str()).collect();
+    for name in files {
+        let path = root.join(name);
+        let failed = |e: std::io::Error| format!("could not correct {name}: {e}");
+        let mut bytes = std::fs::read(&path).map_err(failed)?;
+        for edit in chosen.iter().filter(|edit| edit.file == name) {
+            if edit.start > edit.end || edit.end > bytes.len() {
+                return Ok(0); // the file is not the one that Clippy has seen
+            }
+            bytes.splice(edit.start..edit.end, edit.text.bytes());
+        }
+        std::fs::write(&path, bytes).map_err(failed)?;
+    }
+    Ok(count)
+}
+
+/// The correction, if there is exactly one and Clippy is sure of it.
+fn edits(message: &Json) -> Vec<Edit> {
+    let children = message.get("children").list().iter();
+    let mut ways = children.filter(|child| {
+        let mut spans = child.get("spans").list().iter();
+        spans.any(|span| matches!(span.get("suggested_replacement"), Json::Str(_)))
+    });
+    let (Some(way), None) = (ways.next(), ways.next()) else {
+        return Vec::new();
+    };
+    let edit = |span: &Json| {
+        let sure = span.get("suggestion_applicability").str() == "MachineApplicable";
+        let Json::Str(text) = span.get("suggested_replacement") else {
+            return None;
+        };
+        let in_macro = !matches!(span.get("expansion"), Json::Null);
+        (sure && !in_macro).then(|| Edit {
+            file: span.get("file_name").str().replace('\\', "/"),
+            start: span.get("byte_start").line(),
+            end: span.get("byte_end").line(),
+            text: text.clone(),
+        })
+    };
+    let edits: Option<Vec<Edit>> = way.get("spans").list().iter().map(edit).collect();
+    edits.unwrap_or_default()
+}
+
+fn lint_stage(root: &Path, options: &Options, diff: &Diff) -> Result<Lint, String> {
+    let (has_clippy, out) = lint(root, options)?;
     let all = diagnostics(&String::from_utf8_lossy(&out.stdout));
     // A project can turn a lint into an error. The code compiles all the same.
     let only_a_lint = |d: &Diagnostic| d.code.starts_with("clippy::");
@@ -236,6 +363,9 @@ fn lint_stage(root: &Path, options: &Options, diff: &Diff) -> Result<Lint, Strin
     );
     for w in new.iter().take(MAX_WARNINGS) {
         println!("        {}:{}  {}  {}", w.file, w.line, w.code, w.message);
+        if let Some(help) = &w.help {
+            println!("            help: {help}");
+        }
     }
     if new.len() > MAX_WARNINGS {
         println!("        ... {} more", new.len() - MAX_WARNINGS);
@@ -257,6 +387,24 @@ fn is_new(diff: &Diff, w: &Diagnostic) -> bool {
         c.path.to_string_lossy().replace('\\', "/") == w.file
             && (w.line..=w.end).any(|line| c.touches(line))
     })
+}
+
+/// The first piece of advice that says how to fix it, with the new code if it is short.
+fn help(message: &Json) -> Option<String> {
+    let mut children = message.get("children").list().iter();
+    let child = children.find(|c| {
+        let text = c.get("message").str();
+        // The way to silence a lint is not a way to fix the code.
+        let is_fix = !text.starts_with("for further") && !text.contains("[allow(");
+        c.get("level").str() == "help" && is_fix
+    })?;
+    let mut text = child.get("message").str().lines().next()?.to_string();
+    let code = child.get("spans").list().first();
+    let code = code.map_or("", |span| span.get("suggested_replacement").str());
+    if !code.is_empty() && code.len() < 80 && !code.contains('\n') {
+        text += &format!(": `{code}`");
+    }
+    Some(text)
 }
 
 fn diagnostics(stdout: &str) -> Vec<Diagnostic> {
@@ -286,6 +434,8 @@ fn diagnostics(stdout: &str) -> Vec<Diagnostic> {
             line: span.get("line_start").line(),
             end: span.get("line_end").line(),
             rendered: m.get("rendered").str().into(),
+            help: help(m),
+            edits: edits(m),
         };
         // The library is compiled twice, once as itself and once for its tests.
         if seen.insert((d.file.clone(), d.line, d.code.clone(), d.message.clone())) {
@@ -575,7 +725,7 @@ fn forward(
 }
 
 /// `cargo test` starts the test binaries itself, so killing cargo is not enough.
-fn kill_tree(child: &mut Child) {
+pub fn kill_tree(child: &mut Child) {
     let id = child.id().to_string();
     let result = if cfg!(windows) {
         Command::new("taskkill")
@@ -595,6 +745,26 @@ fn kill_tree(child: &mut Child) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn corrections_do_not_get_in_each_others_way() {
+        let root = std::env::temp_dir().join(format!("rustsure-fix-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.rs"), "let mut é = 1; let mut b = 2;").unwrap();
+        let edit = |start, end, text: &str| Edit {
+            file: "a.rs".into(),
+            start,
+            end,
+            text: text.into(),
+        };
+        let (first, second) = ([edit(4, 8, "")], [edit(20, 24, "")]);
+        let crossing = [edit(6, 10, "x"), edit(0, 1, "y")];
+        assert_eq!(apply(&root, &[&first, &crossing, &[], &second]), Ok(2));
+        let text = std::fs::read_to_string(root.join("a.rs")).unwrap();
+        assert_eq!(text, "let é = 1; let b = 2;");
+        assert_eq!(apply(&root, &[&[edit(5, 500, "")]]), Ok(0));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn only_casts_that_have_a_better_way_are_reported() {

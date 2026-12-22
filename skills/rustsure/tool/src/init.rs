@@ -41,7 +41,7 @@ Not sure how a function of a crate is called? Run `{call} api <crate> <name>`.
 }
 
 /// The shortest command that works for everybody who has the project.
-fn how_to_call(root: &Path) -> String {
+pub fn how_to_call(root: &Path) -> String {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
     let inside = |path: &Path| {
         let (path, root) = (path.canonicalize().ok()?, root.canonicalize().ok()?);

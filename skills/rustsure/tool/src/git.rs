@@ -45,6 +45,23 @@ fn git(root: &Path, args: &[&str]) -> Option<String> {
 }
 
 /// Compares the files on disk with `base`, or with the last commit.
+/// The commit the project is on. None without git or without commits.
+pub fn head(root: &Path) -> Option<String> {
+    git(root, &["rev-parse", "--verify", "HEAD"]).map(|id| id.trim().to_string())
+}
+
+/// A file as it is in a commit. None if it is not there.
+pub fn content(root: &Path, commit: &str, path: &Path) -> Option<Vec<u8>> {
+    let name = path.to_string_lossy().replace('\\', "/");
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["show", &format!("{commit}:./{name}")])
+        .output()
+        .ok()?;
+    out.status.success().then_some(out.stdout)
+}
+
 pub fn diff(root: &Path, base: Option<&str>) -> Result<Diff, String> {
     if git(root, &["rev-parse", "--git-dir"]).is_none() {
         if base.is_some() {
@@ -91,11 +108,13 @@ pub fn diff(root: &Path, base: Option<&str>) -> Result<Diff, String> {
         is_new: true,
         ..Change::default()
     }));
-    // Hidden folders hold installed skills and editor files, not the project.
+    // Hidden folders hold installed skills and editor files, not the project. The
+    // build folder shows up when .gitignore does not name it; cargo marks it.
+    let has_build_folder = root.join("target/CACHEDIR.TAG").is_file();
     changes.retain(|c| {
-        !c.path
-            .iter()
-            .any(|part| part.to_string_lossy().starts_with('.'))
+        let hidden = |part: &std::ffi::OsStr| part.to_string_lossy().starts_with('.');
+        let built = has_build_folder && c.path.starts_with("target");
+        !built && !c.path.iter().any(hidden)
     });
     Ok(Diff {
         base: wanted.to_string(),
@@ -175,7 +194,8 @@ pub fn walk(dir: &Path, visit: &mut impl FnMut(&Path)) {
         if name.starts_with('.') || name == "target" || name == "node_modules" {
             continue;
         }
-        if path.is_symlink() {
+        // Links, and Python environments, are full of other people's code.
+        if path.is_symlink() || path.join("pyvenv.cfg").is_file() {
             continue;
         }
         if path.is_dir() {

@@ -167,6 +167,15 @@ pub fn run(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// For a prompt: the common mistakes, and the other languages in the project.
+pub fn for_prompt(root: &Path) -> Result<(String, Vec<&'static str>), String> {
+    let meta = api::metadata(root, &["--no-deps"])?;
+    let found = Found::in_project(root, &meta);
+    let title = |guide: &str| guide.trim_end_matches(".md").replace('-', " ");
+    let languages = found.ports.iter().map(|(language, _)| *language);
+    Ok((found.mistakes(title), languages.collect()))
+}
+
 /// The short list at the top of a guide. Fast agents skip the guide itself, so
 /// the most important part comes to them.
 fn most_often_wrong(guide: &str) -> String {

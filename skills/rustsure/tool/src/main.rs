@@ -2,11 +2,16 @@
 
 mod api;
 mod audit;
+mod best;
 mod check;
+mod drive;
+mod effects;
 mod git;
+mod golden;
 mod init;
 mod json;
 mod lex;
+mod record;
 mod scan;
 
 use std::path::{Path, PathBuf};
@@ -21,14 +26,24 @@ rustsure: look up real APIs, run the checks, catch the shortcuts
   rustsure check [options]          fmt + clippy + audit + tests, in one digest
   rustsure audit [options]          only the shortcut audit (instant)
   rustsure init                     write the steps into AGENTS.md, for models that do not open skills
+  rustsure original                 for a port: turn the real answers of the Python or TypeScript
+                                    program into Rust tests
+  rustsure drive <task> -- <agent>  lead any agent through write, check, fix and review
+                                    (<task> is text or a file; <agent> is its command,
+                                    which gets the prompt on stdin or in place of {})
 
 options
   --base <ref>          judge everything since <ref>, not only uncommitted work
   --fast                compile, lint and audit; no fmt, no tests
+  --fix                 first apply the corrections that Clippy is sure of, on changed lines
   --timeout <seconds>   stop when the tests print nothing for this long (default 65)
   --allow-no-tests      accept a project where no test runs
   --allow-fewer-tests   accept that tests were removed on purpose
   --dir <path>          run in another folder
+  --rounds <n>          drive: start the agent at most this often (default 8)
+  --minutes <n>         drive: stop a round after this time (default 30)
+  --original <yes|no>   original, drive: may the original program be run? Without this,
+                        only if it seems to change nothing outside of itself
   -- <cargo args>       pass the rest to cargo, for example: -- --all-features
 
 exit code: 0 pass, 1 fail, 2 unproven (no test ran), 3 could not run";
@@ -58,6 +73,9 @@ fn main() -> ExitCode {
 struct Args {
     words: Vec<String>,
     dir: PathBuf,
+    rounds: u32,
+    minutes: u32,
+    original: Option<bool>,
     options: check::Options,
 }
 
@@ -65,9 +83,13 @@ fn parse(args: &[String]) -> Result<Args, String> {
     let mut out = Args {
         words: Vec::new(),
         dir: PathBuf::from("."),
+        rounds: 8,
+        minutes: 30,
+        original: None,
         options: check::Options {
             base: None,
             fast: false,
+            fix: false,
             allow_no_tests: false,
             allow_fewer_tests: false,
             // Just after cargo has named the tests that run for over 60 s.
@@ -81,14 +103,18 @@ fn parse(args: &[String]) -> Result<Args, String> {
         match arg.as_str() {
             "--base" => out.options.base = Some(value()?),
             "--dir" => out.dir = value()?.into(),
-            "--timeout" => {
-                let seconds = value()?;
-                out.options.timeout = seconds
-                    .parse()
-                    .map(Duration::from_secs)
-                    .map_err(|_| format!("--timeout wants seconds, not `{seconds}`"))?;
+            "--timeout" => out.options.timeout = Duration::from_secs(number(arg, &value()?)?),
+            "--rounds" => out.rounds = number(arg, &value()?)?,
+            "--minutes" => out.minutes = number(arg, &value()?)?,
+            "--original" => {
+                out.original = match value()?.as_str() {
+                    "yes" => Some(true),
+                    "no" => Some(false),
+                    other => return Err(format!("{arg} wants yes or no, not `{other}`")),
+                }
             }
             "--fast" => out.options.fast = true,
+            "--fix" => out.options.fix = true,
             "--allow-no-tests" => out.options.allow_no_tests = true,
             "--allow-fewer-tests" => out.options.allow_fewer_tests = true,
             "--" => {
@@ -104,6 +130,11 @@ fn parse(args: &[String]) -> Result<Args, String> {
         }
     }
     Ok(out)
+}
+
+fn number<T: std::str::FromStr>(option: &str, text: &str) -> Result<T, String> {
+    text.parse()
+        .map_err(|_| format!("{option} wants a whole number, not `{text}`"))
 }
 
 fn dispatch(args: &[String]) -> Result<ExitCode, String> {
@@ -131,6 +162,22 @@ fn dispatch(args: &[String]) -> Result<ExitCode, String> {
         }
         ["api", krate] => api::run(&workspace(&args.dir)?, krate, None)?,
         ["api", krate, name] => api::run(&workspace(&args.dir)?, krate, Some(name))?,
+        ["drive", ref task @ ..] => {
+            let task = task.join(" ");
+            let task = match std::fs::read_to_string(&task) {
+                Ok(text) => text,
+                Err(_) => task, // not a file, so it is the task itself
+            };
+            let plan = drive::Plan {
+                task: &task,
+                agent: &args.options.cargo_args,
+                rounds: args.rounds.max(1),
+                limit: Duration::from_secs(u64::from(args.minutes) * 60),
+                original: args.original,
+            };
+            return drive::run(&workspace(&args.dir)?, &plan, &args.options);
+        }
+        ["original"] => return record::step_by_step(&workspace(&args.dir)?, args.original),
         ["init"] => init::run(&workspace(&args.dir)?)?,
         ["scan"] => scan::run(&workspace(&args.dir)?)?,
         _ => return Err(format!("unknown command `{}`\n\n{HELP}", words.join(" "))),
