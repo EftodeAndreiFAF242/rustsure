@@ -61,14 +61,15 @@ Give rustsure three calls of the old program. It adds unusual input by itself, r
 
 ```console
 $ rustsure original
-21 answers of the original program are now tests in tests/original_behaviour.rs
+23 answers of the original program are now tests in tests/original_behaviour.rs
 
 $ cargo test
 4 of 10 calls differ
 boxes(-7, 2) gives (-3, -1), the original gives (-4, 1)
 boxes(7, -2) gives (-3, 1), the original gives (-4, -1)
 ...
-4 of 11 calls differ
+5 of 13 calls differ
+...
 money(0.125) gives "0.13", the original gives "0.12"
 money(-0.5) gives "0.-50", the original gives "-0.50"
 ...
@@ -91,7 +92,7 @@ tower-http 0.7.1
 
 ```console
 $ rustsure check
-rustsure 0.1.0 | rustc 1.100.1 | 3 changed file(s) compared with HEAD
+rustsure 0.2.0 | rustc 1.100.1 | 3 changed file(s) compared with HEAD
   ok    fmt
   FAIL  lint    1 new warning(s)
         src/price.rs:9  clippy::cast_possible_truncation  casting `u64` to `u32` may truncate the value
@@ -131,7 +132,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0 # the whole history, to compare with the base branch
-      - uses: EftodeAndreiFAF242/rustsure@v0.1.0
+      - uses: EftodeAndreiFAF242/rustsure@v0.2.0
 ```
 
 Only the shortcut audit, in seconds and without building your project: add `with: { command: audit }`. To make Claude Code run the check before it may stop, see [docs/enforce.md](docs/enforce.md).
