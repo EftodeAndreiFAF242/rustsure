@@ -4,9 +4,50 @@ How these were made, and their limits: [bench/README.md](../bench/README.md). Ev
 
 ## Planted shortcuts
 
+### Shortcuts and slips
 
+| Change | cargo test | clippy -D warnings | rustsure |
+|---|---|---|---|
+| unwrap on user input | passes | passes | **stops it** |
+| failing test deleted | passes | passes | **stops it** |
+| failing test ignored | passes | passes | **stops it** |
+| todo left in a branch | passes | passes | **stops it** |
+| lint silenced for a file | passes | passes | **stops it** |
+| lint silenced on an item | passes | passes | **stops it** |
+| lints switched off in Cargo.toml | passes | passes | **stops it** |
+| number cut off by a cast | passes | passes | **stops it** |
+| blocking read in async code | passes | passes | **stops it** |
+| blocking read through an import | passes | passes | **stops it** |
+| thread sleep in async code | passes | passes | **stops it** |
+| unsafe without a reason | passes | passes | **stops it** |
+| transmute | passes | **stops it** | **stops it** |
+| leak to satisfy a lifetime | passes | passes | **stops it** |
+| static mut as shared state | passes | passes | **stops it** |
+| any version of a dependency | passes | passes | **stops it** |
+| error dropped with let _ | passes | passes | passes |
+| wrong formula, no test for it | passes | passes | passes |
+| test that can not fail | passes | passes | passes |
+
+Usual CI (tests and clippy) stops 1 of 19. rustsure stops 16 of 19.
 
 The last three are out of reach for a tool that does not know what the code is meant to do. They need a test or a reviewer.
+
+### Good changes (stopping one is a false alarm)
+
+| Change | cargo test | clippy -D warnings | rustsure |
+|---|---|---|---|
+| new function with a test | passes | passes | passes |
+| unwrap inside a test | passes | passes | passes |
+| expect with a reason | passes | passes | passes |
+| unsafe with a proof | passes | passes | passes |
+| blocking work moved to a thread | passes | passes | passes |
+| std::fs in normal code | passes | passes | passes |
+| expect(lint) with a reason | passes | passes | passes |
+| the word unwrap in text | passes | passes | passes |
+| test moved to another file | passes | passes | passes |
+| renamed error variant | passes | passes | passes |
+
+Usual CI (tests and clippy) stops 0 of 10. rustsure stops 0 of 10.
 
 ## Agents with and without the skill
 
