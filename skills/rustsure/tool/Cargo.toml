@@ -5,6 +5,7 @@ edition = "2021"
 rust-version = "1.74"
 description = "Gate Rust written by AI coding agents: look up real crate APIs, run the checks, catch the shortcuts."
 license = "MIT OR Apache-2.0"
+readme = "README.md"
 repository = "https://github.com/EftodeAndreiFAF242/rustsure"
 keywords = ["ai", "agents", "lint", "ci", "skill"]
 categories = ["development-tools", "command-line-utilities"]

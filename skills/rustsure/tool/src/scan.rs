@@ -177,21 +177,15 @@ pub fn for_prompt(root: &Path) -> Result<(String, Vec<&'static str>), String> {
 }
 
 /// The short list at the top of a guide. Fast agents skip the guide itself, so
-/// the most important part comes to them.
+/// the most important part comes to them. The tool is also published without the
+/// guides, so it has a copy of the lists. `checks/skill.py` keeps the two the same.
 fn most_often_wrong(guide: &str) -> String {
-    let text = match guide {
-        "web-backend.md" => include_str!("../../references/web-backend.md"),
-        "async.md" => include_str!("../../references/async.md"),
-        "cli.md" => include_str!("../../references/cli.md"),
-        "low-level.md" => include_str!("../../references/low-level.md"),
-        "port-from-python.md" => include_str!("../../references/port-from-python.md"),
-        "port-from-typescript.md" => include_str!("../../references/port-from-typescript.md"),
-        _ => "",
-    };
-    text.lines()
-        .skip_while(|line| *line != "## Most often wrong")
+    let title = format!("# {guide}");
+    include_str!("mistakes.md")
+        .lines()
+        .skip_while(|line| *line != title)
         .skip(1)
-        .take_while(|line| !line.starts_with("## "))
+        .take_while(|line| !line.starts_with("# "))
         .filter(|line| !line.is_empty())
         .map(|line| format!("  {line}\n"))
         .collect()

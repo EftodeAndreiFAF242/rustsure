@@ -16,7 +16,7 @@ False alarms cost more than misses: people switch off a tool that cries wolf.
 - Write for an agent in the middle of a task: what to do, then why, in few words.
 - Write only what a good model gets wrong. It already knows what a `Vec` is.
 - Every Rust example has to run: `cargo test --doc` in `checks/`.
-- `python checks/skill.py` finds dead links and broken front matter.
+- `python checks/skill.py` finds dead links and broken front matter. If you change a list "Most often wrong", add `--write`: the tool has a copy of these lists.
 
 ## The checker
 

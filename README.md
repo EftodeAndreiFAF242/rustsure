@@ -129,7 +129,7 @@ jobs:
   rustsure:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0 # the whole history, to compare with the base branch
       - uses: EftodeAndreiFAF242/rustsure@v0.2.1

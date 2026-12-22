@@ -23,7 +23,7 @@ jobs:
       run:
         working-directory: skills/rustsure/tool
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt && rustup default stable
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
@@ -32,14 +32,21 @@ jobs:
   oldest-rust:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: rustup toolchain install 1.74 --profile minimal
       - run: cargo +1.74 build --manifest-path skills/rustsure/tool/Cargo.toml
+
+  package: # what `cargo install` gets: the tool alone, without the folders around it
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo package --locked --manifest-path skills/rustsure/tool/Cargo.toml
 
   guides:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       - if: github.event_name == 'schedule'
         run: cargo update --manifest-path checks/Cargo.toml
@@ -59,7 +66,7 @@ jobs:
       run:
         working-directory: skills/rustsure/assets/${{ matrix.app }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt && rustup default stable
       - if: github.event_name == 'schedule'
         run: cargo update
@@ -74,21 +81,21 @@ jobs:
         set: [development, final, later]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
       - run: python3 bench/run.py --self-test --set ${{ matrix.set }}
 
   planted-shortcuts:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt && rustup default stable
       - run: python3 bench/planted/run.py >> "$GITHUB_STEP_SUMMARY"
 
   the-action-itself:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - run: rustup toolchain install stable --profile minimal && rustup default stable
