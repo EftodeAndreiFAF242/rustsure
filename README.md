@@ -61,14 +61,15 @@ Give rustsure three calls of the old program. It adds unusual input by itself, r
 
 ```console
 $ rustsure original
-21 answers of the original program are now tests in tests/original_behaviour.rs
+23 answers of the original program are now tests in tests/original_behaviour.rs
 
 $ cargo test
 4 of 10 calls differ
 boxes(-7, 2) gives (-3, -1), the original gives (-4, 1)
 boxes(7, -2) gives (-3, 1), the original gives (-4, -1)
 ...
-4 of 11 calls differ
+5 of 13 calls differ
+...
 money(0.125) gives "0.13", the original gives "0.12"
 money(-0.5) gives "0.-50", the original gives "-0.50"
 ...
