@@ -2,6 +2,7 @@
 
 import json
 import re
+import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -33,4 +34,11 @@ market = json.loads((ROOT / ".claude-plugin/marketplace.json").read_text(encodin
 cargo = (SKILL / "tool/Cargo.toml").read_text(encoding="utf-8")
 assert plugin["name"] == market["plugins"][0]["name"] == "rustsure"
 assert f'version = "{plugin["version"]}"' in cargo, "plugin.json and Cargo.toml differ in version"
+# The numbers in README.md point to these tables, and CI repeats the planted cases.
+results = (ROOT / "docs/results.md").read_text(encoding="utf-8")
+sys.path.insert(0, str(ROOT / "bench/planted"))
+from cases import BAD, GOOD
+for case in [*BAD, *GOOD]:
+    assert f"| {case} |" in results, f"docs/results.md does not show the planted case: {case}"
+
 print(f"skill is valid: {len(guides)} guides, about {len(text) // 4} tokens in SKILL.md")
