@@ -17,8 +17,8 @@ impl Quality {
             let mut lines = report.lines();
             lines.find_map(|line| line.trim_start().strip_prefix(start))
         };
-        let lint = stage("FAIL  lint    ").and_then(|text| text.strip_suffix(" error(s)"));
-        if let Some(errors) = lint.and_then(|count| count.parse().ok()) {
+        let lint = stage("FAIL  lint    ").and_then(|text| text.split_once(" error"));
+        if let Some(errors) = lint.and_then(|(count, _)| count.parse().ok()) {
             return Quality::Broken { errors };
         }
         if code == 0 {
@@ -109,9 +109,9 @@ mod tests {
 
     #[test]
     fn reads_the_quality_from_a_report() {
-        let broken = "  ok    fmt\n  FAIL  lint    12 error(s)\n";
+        let broken = "  ok    fmt\n  FAIL  lint    12 errors\n";
         assert_eq!(Quality::of(1, broken), Quality::Broken { errors: 12 });
-        let warnings = "  FAIL  lint    2 new warning(s)\n  ok    test    5 passed\n";
+        let warnings = "  FAIL  lint    2 new warnings\n  ok    test    5 passed\n";
         assert_eq!(Quality::of(1, warnings), failed(0));
         let tests =
             "  ok    lint    0 new warnings\n  FAIL  test    5 passed, 3 failed, 1 ignored\n";

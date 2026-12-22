@@ -4,6 +4,7 @@
 //! does not depend on the model. Every round is a new, short conversation, so a
 //! small context is enough; the state of the work is in the files.
 
+use crate::audit::counted;
 use crate::best::{files, Best, Quality};
 use crate::check::{self, Options};
 use crate::{git, init, record, scan};
@@ -44,7 +45,8 @@ pub fn run(root: &Path, plan: &Plan, options: &Options) -> Result<ExitCode, Stri
     let before = files(root, &git::diff(root, base.as_deref())?);
     let mut last_files = before.clone();
     if !before.is_empty() {
-        println!("note: {} file(s) with changes that are not committed. Commit them first if you want to be able to undo what the agent does.", before.len());
+        let files = counted(before.len(), "file");
+        println!("note: {files} with changes that are not committed. Commit them first if you want to be able to undo what the agent does.");
     }
 
     let mut step = "write";
@@ -120,7 +122,8 @@ pub fn run(root: &Path, plan: &Plan, options: &Options) -> Result<ExitCode, Stri
         }
 
         if code == 0 && reviewed {
-            println!("\n=== rustsure drive: finished after {round} round(s)");
+            let rounds = counted(round as usize, "round");
+            println!("\n=== rustsure drive: finished after {rounds}");
             return Ok(ExitCode::SUCCESS);
         } else if code == 0 {
             reviewed = true;
@@ -143,8 +146,8 @@ pub fn run(root: &Path, plan: &Plan, options: &Options) -> Result<ExitCode, Stri
         round += 1;
     }
     println!(
-        "\n=== rustsure drive: stopped after {} round(s)",
-        round.min(plan.rounds)
+        "\n=== rustsure drive: stopped after {}",
+        counted(round.min(plan.rounds) as usize, "round")
     );
     let (code, report) = check(root, base.as_deref(), options)?;
     print!("{report}");

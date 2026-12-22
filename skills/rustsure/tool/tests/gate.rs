@@ -160,7 +160,7 @@ fn committed_work_is_judged_with_base() {
     );
     p.commit();
     let (code, text) = p.run(&["audit"]);
-    has(&text, &["0 changed file(s)"]);
+    has(&text, &["0 changed files"]);
     assert_eq!(code, 0);
     let (code, text) = p.run(&["audit", "--base", "start"]);
     has(&text, &["src/lib.rs:2  unfinished"]);
@@ -185,7 +185,7 @@ fn old_warnings_are_not_blamed_on_new_work() {
     has(
         &text,
         &[
-            "1 new warning(s) (1 on lines you did not touch",
+            "1 new warning (1 on lines you did not touch",
             "src/new.rs:2  clippy::cast_possible_truncation",
         ],
     );
@@ -207,7 +207,7 @@ fn a_lint_is_not_a_compile_error() {
         let (code, text) = p.run(&["check"]);
         assert_eq!(code, 1, "{text}");
         // The failing test is the real problem, so it has to be seen.
-        has(&text, &["1 new warning(s)", "clippy::eq_op", "1 failed"]);
+        has(&text, &["1 new warning", "clippy::eq_op", "1 failed"]);
     }
 }
 
@@ -232,7 +232,7 @@ fn an_installed_copy_of_rustsure_is_not_the_project() {
     copy(skill, &p.0.join("agent/skills/rustsure"));
     let (code, text) = p.run(&["check"]);
     assert_eq!(code, 0, "{text}");
-    has(&text, &["0 changed file(s)"]);
+    has(&text, &["0 changed files"]);
     let (_, text) = p.run(&["scan"]);
     assert!(!text.contains("port-from"), "{text}");
 }
@@ -275,7 +275,7 @@ fn compile_errors_are_grouped_with_a_hint() {
     has(
         &text,
         &[
-            "2 error(s)",
+            "2 errors",
             "error[E0382]",
             "also 1 more: src",
             "think: Two places want",
@@ -294,10 +294,7 @@ fn deleting_a_failing_test_is_noticed() {
         "pub fn half(n: u32) -> Option<u32> {\n    Some(n / 2)\n}\n",
     );
     let (code, text) = p.run(&["check"]);
-    has(
-        &text,
-        &["weaker-tests", "1 test(s) removed", "verdict: FAIL"],
-    );
+    has(&text, &["weaker-tests", "1 test removed", "verdict: FAIL"]);
     assert_eq!(code, 1);
     let (code, text) = p.run(&["check", "--allow-fewer-tests"]);
     has(&text, &["0 tests ran", "verdict: UNPROVEN"]);
@@ -413,7 +410,7 @@ fn drive_leads_an_agent_to_the_end() {
     assert_eq!(code, 0, "{out}");
     let steps = std::fs::read_to_string(p.0.join("target/steps")).unwrap();
     assert_eq!(steps, "ask ask write fix review ", "{out}");
-    assert!(out.contains("finished after 3 round(s)"), "{out}");
+    assert!(out.contains("finished after 3 rounds"), "{out}");
 }
 
 #[test]

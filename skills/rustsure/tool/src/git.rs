@@ -113,7 +113,7 @@ pub fn diff(root: &Path, base: Option<&str>) -> Result<Diff, String> {
     let wanted = base.unwrap_or("HEAD");
     if wanted.starts_with('-') || git(root, &["rev-parse", "--verify", wanted]).is_none() {
         return Err(format!(
-            "git does not know `{wanted}`; in CI, check out the full history (fetch-depth: 0)"
+            "git does not know `{wanted}`. Is the history that long? In CI, check out all of it (fetch-depth: 0)"
         ));
     }
     let start = git(root, &["merge-base", wanted, "HEAD"])
