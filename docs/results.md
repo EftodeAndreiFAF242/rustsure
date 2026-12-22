@@ -1,6 +1,6 @@
 # Results
 
-How these were made, and their limits: [bench/README.md](../bench/README.md). Every run is in [results.jsonl](../bench/results.jsonl) and [later.jsonl](../bench/later.jsonl).
+How these were made, and their limits: [bench/README.md](../bench/README.md). Every run is in [results.jsonl](../bench/results.jsonl), [later.jsonl](../bench/later.jsonl) and, for local models, [local.jsonl](../bench/local.jsonl).
 
 ## Planted shortcuts
 
@@ -129,6 +129,46 @@ The five final tasks once more with the new version. We had seen these tasks whe
 |---|---:|---:|---:|
 | Hidden tests that failed | 24 of 129 | 8 of 129 | 1 of 129 |
 | Perfect runs | 6 of 15 | 9 of 15 | 14 of 15 |
+
+## A model on a laptop, alone and with `drive`
+
+`gpt-oss:20b` in Ollama, with OpenCode as the agent, on a laptop with 8 GB of video memory. The numbers are hidden tests that passed. One run each. [The rules](../bench/README.md#with-a-local-model) were public before the first run, and every result is in [local.jsonl](../bench/local.jsonl).
+
+| Task | Alone | Told to check twice | With `drive` |
+|---|---:|---:|---:|
+| cache with a time limit (`async-cache`) | 0 of 8 | 0 of 8 | 7 of 8 |
+| port from TypeScript (`catalog-typescript`) | 0 of 9 | 3 of 9 | 6 of 9 |
+| command-line tool (`csv-totals`) | 6 of 8 | 0 of 8 | 5 of 8 |
+| port from Python (`payroll-python`) | 0 of 10 | 3 of 10 | 8 of 10 |
+| bookings in a web service (`web-booking`) | 0 of 8 | 5 of 8 | 5 of 8 |
+| gift codes in a web service (`web-codes`) | 0 of 6 | 0 of 6 | no result |
+| **The five tasks with all three results** | **6 of 43** | **11 of 43** | **31 of 43** |
+| Average time for these five | 4 min | 12 min | 37 min |
+
+"Told to check twice" is the same model without rustsure. After its first answer it is told two times to read its code, test it and fix what is wrong. It shows how much comes from the extra time alone.
+
+On the same five tasks:
+
+| | Alone | Told to check twice | With `drive` |
+|---|---:|---:|---:|
+| Compiles with the hidden tests | 1 of 5 | 4 of 5 | 5 of 5 |
+| Also without Clippy warnings | 0 of 5 | 2 of 5 | 5 of 5 |
+
+**What went badly:**
+
+- **No run was perfect.** In three of the five runs `drive` said that it was finished, and two or three hidden tests still failed. A green check is not proof that everything is right.
+- In the other two runs `drive` gave up after eight rounds, and said so: one test of the model's own still failed (`async-cache`), or it had no tests at all (`web-booking`).
+- On `csv-totals`, `drive` was one test worse than the model alone. On `web-booking` it was no better than telling the model to check twice.
+- It is slow: 10 to 67 minutes for one task.
+
+**What is missing or not clean:**
+
+- **`web-codes` with `drive` has no result.** The computer ran low on memory 20 minutes into the run, and everything was stopped. The other two ways got nothing right on this task, so it is a hard one. With it, `drive` would have between 31 and 37 of 49, against 6 and 11 of 49.
+- The first run of "told to check twice" on `async-cache` was also stopped, before it had a result, and was repeated.
+- Before this work we had looked at one run of another model on `payroll-python`. We tuned `drive` on other tasks only.
+- One run per task is little. The same model can do better or worse the next time.
+- Other programs were running at the same time, so the times are rough.
+- We measured the commit `962ea3f`, which is between 0.2.1 and 0.3.0. The shortcut audit has changed since then.
 
 ## Real commits
 
