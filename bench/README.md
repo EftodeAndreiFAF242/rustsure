@@ -20,7 +20,7 @@ python bench/run.py --set final --agent claude --model claude-haiku-5-5 --reps 3
 python bench/run.py --report
 ```
 
-`--agent claude` uses Claude Code and `--agent agy` uses the Antigravity CLI. Runs cost usage, and agents can run commands on your machine, so use a machine where that is fine.
+`--agent claude` uses Claude Code, `--agent agy` uses the Antigravity CLI, and `opencode` and `qwen` work with a local model. Runs cost usage, and agents can run commands on your machine, so use a machine where that is fine.
 
 ### Three sets of tasks
 
@@ -30,6 +30,29 @@ python bench/run.py --report
 - `tasks/later/` has one task. The final runs showed that a fast model sometimes does not open the guide, so `rustsure scan` now prints the most common mistakes. This task was written after that change, to test it. Its runs, and a repetition of the final tasks with the new version, are in `later.jsonl`.
 
 `--self-test` checks all sets: the reference solution has to pass every hidden test, and the untouched start must not.
+
+### With a local model
+
+Small models need more than a skill, so here we measure `rustsure drive` as well. A local model runs in [Ollama](https://ollama.com), and [OpenCode](https://opencode.ai) is the agent:
+
+```sh
+python bench/run.py --set final --agent opencode --model gpt-oss:20b --arms plain,again,drive --jobs 1 --results bench/local.jsonl
+```
+
+| Arm | What happens |
+|---|---|
+| `plain` | The agent alone, one conversation |
+| `again` | The agent alone, then told twice to read its code, test it and fix what is wrong. Without rustsure. This shows how much of the effect is only the extra time |
+| `drive` | `rustsure drive` leads the agent |
+
+The rules, written down before the first of these runs:
+
+- We tuned `drive` on `development/` only. The runs there are not evidence, and we do not report them as such. The tasks in `final/` and `later/` decide.
+- The version is frozen before the first run. If it changes later, new runs go to a new file.
+- Every run counts, also a bad one. Only a run that never started is repeated, for example because the model server was down.
+- Two things that are not perfect: before this work we looked at one run of another model on `final/payroll-python`, and while writing the test generator we looked at the function signatures of the two ports in `final/`. We did not open their hidden tests for it, but the same author wrote them.
+
+The model sees nothing of the machine: it gets an empty home folder, and a list of the shell commands that it may run.
 
 ## What to keep in mind
 
