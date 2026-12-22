@@ -14,3 +14,5 @@ python -m http.server --directory page 8000   # http://localhost:8000
 ```
 
 The workflow `page.yml` puts it on GitHub Pages. It only runs when a maintainer starts it.
+
+The font is [Atkinson Hyperlegible Next](https://github.com/googlefonts/atkinson-hyperlegible-next) by the Braille Institute, under the [Open Font License](page/fonts/OFL.txt).
