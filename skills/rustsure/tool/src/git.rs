@@ -44,7 +44,6 @@ fn git(root: &Path, args: &[&str]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// Compares the files on disk with `base`, or with the last commit.
 /// The commit the project is on. None without git or without commits.
 pub fn head(root: &Path) -> Option<String> {
     git(root, &["rev-parse", "--verify", "HEAD"]).map(|id| id.trim().to_string())
@@ -62,6 +61,15 @@ pub fn content(root: &Path, commit: &str, path: &Path) -> Option<Vec<u8>> {
     out.status.success().then_some(out.stdout)
 }
 
+/// Is this file part of rustsure itself, installed for an agent? In the repository of
+/// rustsure `skills` is at the top, and there it is the project.
+fn is_installed_copy(path: &Path) -> bool {
+    let parts: Vec<_> = path.iter().collect();
+    let inside = parts.windows(2).skip(1);
+    inside.into_iter().any(|two| two == ["skills", "rustsure"])
+}
+
+/// Compares the files on disk with `base`, or with the last commit.
 pub fn diff(root: &Path, base: Option<&str>) -> Result<Diff, String> {
     if git(root, &["rev-parse", "--git-dir"]).is_none() {
         if base.is_some() {
@@ -114,7 +122,7 @@ pub fn diff(root: &Path, base: Option<&str>) -> Result<Diff, String> {
     changes.retain(|c| {
         let hidden = |part: &std::ffi::OsStr| part.to_string_lossy().starts_with('.');
         let built = has_build_folder && c.path.starts_with("target");
-        !built && !c.path.iter().any(hidden)
+        !built && !c.path.iter().any(hidden) && !is_installed_copy(&c.path)
     });
     Ok(Diff {
         base: wanted.to_string(),
@@ -194,8 +202,9 @@ pub fn walk(dir: &Path, visit: &mut impl FnMut(&Path)) {
         if name.starts_with('.') || name == "target" || name == "node_modules" {
             continue;
         }
-        // Links, and Python environments, are full of other people's code.
-        if path.is_symlink() || path.join("pyvenv.cfg").is_file() {
+        // Links, Python environments and installed skills are full of other people's code.
+        let foreign = ["pyvenv.cfg", "SKILL.md"];
+        if path.is_symlink() || foreign.iter().any(|file| path.join(file).is_file()) {
             continue;
         }
         if path.is_dir() {
@@ -218,6 +227,14 @@ mod tests {
         assert_eq!(changes[0].path, PathBuf::from("src/a.rs"));
         assert_eq!(changes[0].added, [3, 10, 11]);
         assert_eq!(changes[0].removed, ["old one", "-- old two"]);
+    }
+
+    #[test]
+    fn knows_an_installed_copy_of_itself() {
+        let installed = |path: &str| is_installed_copy(Path::new(path));
+        assert!(installed("agent/skills/rustsure/tool/src/main.rs"));
+        assert!(!installed("skills/rustsure/tool/src/main.rs"));
+        assert!(!installed("src/skills/rustsure.rs") && !installed("src/skills/other/a.rs"));
     }
 
     #[test]
