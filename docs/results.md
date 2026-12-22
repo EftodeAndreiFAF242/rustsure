@@ -167,8 +167,8 @@ We did this three times. Each time we chose ten new projects, measured, read eve
 | Projects | Rules at that time | Stopped | Our mistakes | Same projects now |
 |---|---|---:|---:|---:|
 | actix-web, diesel, fd, just, nextest, ratatui, rayon, regex, tracing, zoxide | 0.3.0 | 49 of 557 (9%) | 16 | 33 of 557 (6%) |
-| crossbeam, tonic, prost, mio, image, hyperfine, rand, gitoxide, gitui, eza | between the two | 63 of 541 (12%) | 22 | 46 of 541 (9%) |
-| the ten above | now | 49 of 600 (8%) | 8 | |
+| crossbeam, tonic, prost, mio, image, hyperfine, rand, gitoxide, gitui, eza | between 0.3.0 and 0.3.1 | 63 of 541 (12%) | 22 | 46 of 541 (9%) |
+| the ten above | 0.3.1 | 49 of 600 (8%) | 8 | |
 
 The last column proves little, because the rules were corrected with these projects. The same is true for ten others that we used before (bat, helix, hyper, nushell, reqwest, rustls, serde, sqlx, starship, tokio: 52 of 600 (9%)) and for the first four (ripgrep, axum, clap, uv: 6 of 240 (2%)).
 
