@@ -1,6 +1,6 @@
 {
   "name": "rustsure",
-  "description": "rustsure: Rust that your coding agent can prove.",
+  "description": "rustsure: catches what AI agents do to make a Rust build green: deleted tests, silenced lints, new unwraps.",
   "owner": {
     "name": "Andrei Eftode",
     "url": "https://github.com/EftodeAndreiFAF242"
@@ -9,7 +9,7 @@
     {
       "name": "rustsure",
       "source": "./",
-      "description": "Makes coding agents write Rust that is proven to work: real crate APIs, one short check, no hidden shortcuts."
+      "description": "Catches what AI agents do to make a Rust build green: deleted tests, silenced lints, new unwraps. Also real crate APIs and one short check."
     }
   ]
 }

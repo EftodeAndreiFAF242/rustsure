@@ -4,14 +4,14 @@ A small checker for Rust that was written by an AI agent, or by anybody in a hur
 
 ```console
 $ rustsure check
-rustsure 0.3.1 | rustc 1.100.1 | 3 changed file(s) compared with HEAD
+rustsure 0.3.1 | rustc 1.100.1 | 3 changed files compared with HEAD
   ok    fmt
-  FAIL  lint    1 new warning(s)
+  FAIL  lint    1 new warning
         src/price.rs:9  clippy::cast_possible_truncation  casting `u64` to `u32` may truncate the value
-  FAIL  audit   3 shortcut(s), 0 note(s)
-        src/cache.rs:21  blocking-in-async  `std::fs` stops a runtime thread and every task on it; use the async version or `spawn_blocking`
-        src/price.rs  weaker-tests  2 assertion(s) removed and 0 added; if the behaviour changed on purpose, say so and pass --allow-fewer-tests
-        src/price.rs:18  unwrap  panics on the unhappy path; return an error with `?`, or use `.expect("why this cannot fail")` if it truly cannot
+  FAIL  audit   3 shortcuts, 0 notes
+        src/cache.rs:21  blocking-in-async  `std::fs` holds up every other task on this thread; use the async version or `spawn_blocking`
+        src/price.rs  weaker-tests  2 assertions removed and 0 added; if the behaviour changed on purpose, say so and pass --allow-fewer-tests
+        src/price.rs:18  unwrap  panics when this fails; return an error with `?`, or use `.expect("why this cannot fail")` if it truly cannot
   ok    test    5 passed
 verdict: FAIL
 ```
