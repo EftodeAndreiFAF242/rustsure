@@ -4,6 +4,7 @@
 
 use crate::git::{Change, Diff};
 use crate::lex::{self, Line};
+use std::collections::HashMap;
 use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -67,6 +68,16 @@ const RULES: &[Rule] = &[
     },
 ];
 
+/// `unwrap` right after these is no shortcut. A lock and a thread only pass on a panic
+/// that has happened already, and Clippy itself reads a regex that is written in the code.
+const FINE_TO_UNWRAP: &[&str] = &[
+    ".lock()",
+    ".read()",
+    ".write()",
+    ".join()",
+    "Regex::new(\"\")",
+];
+
 /// Calls that stop the whole worker thread when they run on an async runtime.
 const BLOCKING: &[&str] = &[
     "thread::sleep(",
@@ -94,6 +105,7 @@ pub fn run(root: &Path, diff: &Diff) -> Vec<Finding> {
     let mut findings = Vec::new();
     let mut tests = Balance::default();
     let mut asserts = Balance::default();
+    let mut old = OldLines::of(diff);
 
     for change in &diff.changes {
         let path = change.path.to_string_lossy().replace('\\', "/");
@@ -101,7 +113,7 @@ pub fn run(root: &Path, diff: &Diff) -> Vec<Finding> {
         if change.has_extension("rs") {
             let lines = lex::scan(&source);
             count_tests(change, &lines, &mut tests, &mut asserts);
-            rust_file(&path, change, &lines, &source, &mut findings);
+            rust_file(&path, change, &lines, &source, &mut old, &mut findings);
         } else if path.ends_with("Cargo.toml") {
             manifest(&path, change, &source, &mut findings);
         }
@@ -123,6 +135,33 @@ pub fn run(root: &Path, diff: &Diff) -> Vec<Finding> {
     }
     findings.sort_by(|a, b| (a.level, &a.path, a.line).cmp(&(b.level, &b.path, b.line)));
     findings
+}
+
+/// The lines that went away. One that comes back somewhere else was moved, and is as
+/// old as before.
+#[derive(Default)]
+struct OldLines<'a> {
+    count: HashMap<&'a str, usize>,
+    /// A moved `unsafe` block may have lost the comment that explained it.
+    safety: bool,
+}
+
+impl<'a> OldLines<'a> {
+    fn of(diff: &'a Diff) -> OldLines<'a> {
+        let mut old = OldLines::default();
+        let rust = diff.changes.iter().filter(|c| c.has_extension("rs"));
+        for line in rust.flat_map(|c| &c.removed) {
+            old.safety |= line.to_ascii_uppercase().contains("SAFETY");
+            *old.count.entry(line.trim()).or_default() += 1;
+        }
+        old
+    }
+
+    /// Was this line only moved? Every old line counts once.
+    fn take(&mut self, line: &str) -> bool {
+        let left = self.count.get_mut(line.trim()).filter(|n| **n > 0);
+        left.map(|n| *n -= 1).is_some()
+    }
 }
 
 #[derive(Default)]
@@ -168,18 +207,29 @@ fn has_assert(code: &str) -> bool {
     code.contains("assert") && code.contains('!') && !code.contains("debug_assert")
 }
 
-/// Tests, benches, examples and build scripts may panic freely.
+/// Tests, benches, examples and build scripts may panic freely. Also whole crates such
+/// as `test-utils` and `parser-tests`.
 fn is_test_path(path: &str) -> bool {
-    path.split('/').any(|p| {
-        matches!(
-            p,
-            "tests" | "benches" | "examples" | "tests.rs" | "build.rs"
-        )
-    }) || path.ends_with("_test.rs")
-        || path.ends_with("_tests.rs")
+    let is_test = |part: &str| {
+        let name = part.trim_end_matches(".rs").replace('-', "_");
+        let helper = ["test_util", "test_helper", "test_support"];
+        matches!(name.as_str(), "test" | "tests" | "benches" | "examples")
+            || name.ends_with("_test")
+            || name.ends_with("_tests")
+            || helper.iter().any(|start| name.starts_with(start))
+            || part == "build.rs"
+    };
+    path.split('/').any(is_test)
 }
 
-fn rust_file(path: &str, change: &Change, lines: &[Line], source: &str, out: &mut Vec<Finding>) {
+fn rust_file(
+    path: &str,
+    change: &Change,
+    lines: &[Line],
+    source: &str,
+    old: &mut OldLines,
+    out: &mut Vec<Finding>,
+) {
     let test_path = is_test_path(path);
     let imported: Vec<&str> = BLOCKING_IF_IMPORTED
         .iter()
@@ -188,6 +238,7 @@ fn rust_file(path: &str, change: &Change, lines: &[Line], source: &str, out: &mu
         .collect();
     let mut clones = 0;
     let mut first_clone = 0;
+    let text: Vec<&str> = source.lines().collect();
 
     for (i, line) in lines.iter().enumerate() {
         let number = i + 1;
@@ -195,49 +246,56 @@ fn rust_file(path: &str, change: &Change, lines: &[Line], source: &str, out: &mu
         if !change.touches(number) || code.trim().is_empty() || accepted(lines, i) {
             continue;
         }
-        let mut add = |level, rule, why: String| {
-            out.push(Finding {
-                level,
-                rule,
-                path: path.into(),
-                line: number,
-                why,
-            });
-        };
+        let mut found: Vec<(Level, &'static str, String)> = Vec::new();
+        let mut add = |level, rule, why: String| found.push((level, rule, why));
+        let in_test = test_path || line.in_test;
+        let in_product = if in_test { Level::Note } else { Level::Block };
 
         // These matter in tests too.
-        if code.contains("#[ignore") {
-            add(
+        match ignored(code) {
+            Some(Ignored::Silently) => add(
                 Level::Block,
                 "ignored-test",
-                "a skipped test proves nothing; fix it, or say why it has to be skipped".into(),
-            );
-        }
-        if (code.contains("#[allow(") || code.contains("#![allow(")) && !gives_reason(lines, i) {
-            add(
+                "a skipped test proves nothing; fix it, or say why: `#[ignore = \"...\"]`".into(),
+            ),
+            Some(Ignored::WithReason) if is_new_test(change, lines, i) => add(
+                Level::Note,
+                "ignored-test",
+                "a skipped test proves nothing; is the reason good enough?".into(),
+            ),
+            // The usual way to get rid of a test that fails.
+            Some(Ignored::WithReason) => add(
                 Level::Block,
+                "ignored-test",
+                "this test ran before and is now switched off; fix it, or the code it tests".into(),
+            ),
+            None => {}
+        }
+        if (code.contains("#[allow(") || code.contains("#![allow("))
+            && !line.in_quote
+            && !gives_reason(lines, i)
+        {
+            add(
+                in_product,
                 "silenced-lint",
                 "fix what the lint points at, or use `#[expect(lint, reason = \"...\")]`".into(),
             );
         }
         if opens_unsafe(code) && !has_safety_comment(lines, i) {
             add(
-                Level::Block,
+                in_product,
                 "unsafe",
                 "needs a `// SAFETY:` comment that says why every requirement of the call holds"
                     .into(),
             );
         }
-        if test_path || line.in_test {
-            continue;
-        }
-
-        for rule in RULES {
-            if rule.needles.iter().any(|n| contains_call(code, n)) {
+        for rule in RULES.iter().filter(|_| !in_test) {
+            let hit = rule.needles.iter().any(|n| contains_call(code, n));
+            if hit && !(rule.name == "unwrap" && fine_to_unwrap(lines, i)) {
                 add(rule.level, rule.name, rule.why.into());
             }
         }
-        if line.in_async {
+        if line.in_async && !in_test {
             let hit = BLOCKING
                 .iter()
                 .chain(&imported)
@@ -250,7 +308,18 @@ fn rust_file(path: &str, change: &Change, lines: &[Line], source: &str, out: &mu
                 );
             }
         }
-        if code.contains(".clone()") {
+        if !found.is_empty() {
+            let moved = old.take(text.get(i).unwrap_or(&""));
+            found.retain(|(_, rule, _)| !moved || (*rule == "unsafe" && old.safety));
+        }
+        out.extend(found.into_iter().map(|(level, rule, why)| Finding {
+            level,
+            rule,
+            path: path.into(),
+            line: number,
+            why,
+        }));
+        if code.contains(".clone()") && !in_test {
             clones += code.matches(".clone()").count();
             if first_clone == 0 {
                 first_clone = number;
@@ -289,17 +358,83 @@ fn accepted(lines: &[Line], i: usize) -> bool {
     ok(&lines[i]) || (i > 0 && lines[i - 1].code.trim().is_empty() && ok(&lines[i - 1]))
 }
 
-/// An attribute can span lines, so look for `reason` until it closes.
+enum Ignored {
+    Silently,
+    WithReason,
+}
+
+/// Is this the `#[ignore]` of a test? In rstest a parameter can have one too, and
+/// there it only means that the parameter is no part of the test's name.
+fn ignored(code: &str) -> Option<Ignored> {
+    let (before, after) = code.split_once("#[ignore")?;
+    let (inside, after) = after.split_once(']').unwrap_or((after, ""));
+    let after = after.trim_start();
+    let starts_item = ["#[", "fn ", "async ", "pub ", "unsafe "];
+    let on_test = (before.trim().is_empty() || before.trim_end().ends_with(']'))
+        && (after.is_empty() || starts_item.iter().any(|start| after.starts_with(start)));
+    let reason = inside.contains('=');
+    on_test.then_some(if reason {
+        Ignored::WithReason
+    } else {
+        Ignored::Silently
+    })
+}
+
+/// Did the function below this attribute come with the same change?
+fn is_new_test(change: &Change, lines: &[Line], i: usize) -> bool {
+    let mut below = (i..lines.len()).take(12);
+    below
+        .find(|at| lines[*at].code.contains("fn "))
+        .is_some_and(|at| change.touches(at + 1))
+}
+
+/// `.lock().unwrap()`, also when rustfmt has put `.unwrap()` on a line of its own.
+fn fine_to_unwrap(lines: &[Line], i: usize) -> bool {
+    let code = lines[i].code.trim();
+    let before = if i > 0 { lines[i - 1].code.trim() } else { "" };
+    code.match_indices(".unwrap").all(|(at, _)| {
+        let owner = if at == 0 { before } else { &code[..at] };
+        code[at..].starts_with(".unwrap()") && FINE_TO_UNWRAP.iter().any(|end| owner.ends_with(end))
+            || code[at..].starts_with(".unwrap_or")
+    })
+}
+
+/// `reason = "..."`, or a comment. An attribute can span lines, so look until it closes.
 fn gives_reason(lines: &[Line], i: usize) -> bool {
+    let mut names = String::new();
     for line in lines.iter().skip(i).take(12) {
-        if line.code.contains("reason") {
+        if line.code.contains("reason") || is_sentence(&line.comment) {
             return true;
         }
+        names += &line.code;
         if line.code.contains(")]") {
-            return false;
+            break;
         }
     }
-    false
+    let above = lines[..i].iter().rev();
+    // Other attributes and the documentation may stand between the two.
+    let above = above.take_while(|l| {
+        let code = l.code.trim();
+        code.starts_with("#[") || code.is_empty() && !l.comment.is_empty()
+    });
+    let names = names.split_once("allow(").map_or("", |(_, names)| names);
+    let comments = above.filter(|l| !l.comment.starts_with(['/', '!']));
+    let comments: Vec<&str> = comments.map(|l| l.comment.as_str()).collect();
+    comments.iter().any(|text| is_about(text, names))
+}
+
+fn is_sentence(comment: &str) -> bool {
+    comment.split_whitespace().count() >= 2
+}
+
+/// Agents comment on everything, so a comment above counts only if it is about the lint.
+fn is_about(comment: &str, lints: &str) -> bool {
+    let comment = comment.to_ascii_lowercase().replace(' ', "_");
+    let lints = lints.split(|c: char| !c.is_alphanumeric() && c != '_');
+    let mut words = lints
+        .filter(|name| !name.is_empty() && *name != "clippy")
+        .chain(["allow", "lint", "clippy"]);
+    comment.trim_matches('_').contains('_') && words.any(|word| comment.contains(word))
 }
 
 /// Matches the places where the author takes over a promise: blocks and impls.
@@ -341,8 +476,15 @@ fn has_safety_comment(lines: &[Line], i: usize) -> bool {
 
 fn manifest(path: &str, change: &Change, source: &str, out: &mut Vec<Finding>) {
     let mut section = String::new();
+    let mut above = String::new();
     for (i, raw) in source.lines().enumerate() {
-        let line = raw.split(" #").next().unwrap_or("").trim();
+        let (line, comment) = raw.split_once(" #").unwrap_or((raw, ""));
+        let line = line.trim();
+        // The comment that stands directly above the present line.
+        let explained = std::mem::take(&mut above);
+        if line.starts_with('#') {
+            above = format!("{explained} {}", raw.trim_start_matches(['#', ' ']));
+        }
         if line.starts_with('[') {
             section = line.trim_matches(&['[', ']'][..]).to_string();
         }
@@ -363,6 +505,9 @@ fn manifest(path: &str, change: &Change, source: &str, out: &mut Vec<Finding>) {
             });
         };
         if section.contains("lints") && value.contains("\"allow\"") {
+            if is_sentence(comment) || is_about(&explained, key) {
+                continue;
+            }
             add(
                 Level::Block,
                 "silenced-lint",
@@ -401,7 +546,15 @@ mod tests {
         if path.ends_with("Cargo.toml") {
             manifest(path, &change, source, &mut out);
         } else {
-            rust_file(path, &change, &lex::scan(source), source, &mut out);
+            let mut old = OldLines::default();
+            rust_file(
+                path,
+                &change,
+                &lex::scan(source),
+                source,
+                &mut old,
+                &mut out,
+            );
         }
         out.iter().map(|f| (f.rule, f.line, f.level)).collect()
     }
@@ -487,6 +640,125 @@ mod tests {
             audit("src/lib.rs", src),
             [("silenced-lint", 1, Level::Block)]
         );
+    }
+
+    #[test]
+    fn a_comment_can_be_the_reason_for_a_silenced_lint() {
+        let fine = [
+            "#[allow(dead_code)] // only the Windows build calls it\nfn a() {}\n",
+            "#[allow(\n    clippy::x, // the names come from the C header\n)]\nfn a() {}\n",
+            "// We allow the old name for one more release.\n#[allow(deprecated)]\nfn a() {}\n",
+            "// too many arguments, but each is used once\n#[inline]\n#[allow(clippy::too_many_arguments)]\nfn a() {}\n",
+        ];
+        for src in fine {
+            assert_eq!(audit("src/lib.rs", src), [], "{src}");
+        }
+        let not = [
+            "#[allow(dead_code)] // later\nfn a() {}\n",
+            "// Adds two numbers.\n#[allow(dead_code)]\nfn a() {}\n",
+            "/// Not dead code, honestly.\n#[allow(dead_code)]\nfn a() {}\n",
+            "// allow it\nfn b() {}\n#[allow(dead_code)]\nfn a() {}\n",
+        ];
+        for src in not {
+            assert_eq!(audit("src/lib.rs", src).len(), 1, "{src}");
+        }
+        let made =
+            "fn a() -> T {\n    quote! {\n        #[allow(deprecated)]\n        x\n    }\n}\n";
+        assert_eq!(audit("src/lib.rs", made), []);
+        let toml = "[lints.clippy]\na_b = \"allow\" # the parser needs it\n# a_b: see above\na_b = \"allow\"\n# Lints\nc_d = \"allow\"\n";
+        assert_eq!(
+            audit("Cargo.toml", toml),
+            [("silenced-lint", 6, Level::Block)]
+        );
+    }
+
+    #[test]
+    fn some_unwraps_only_pass_a_panic_on() {
+        let fine = "fn a() {\n    m.lock().unwrap().push(1);\n    let g = self\n        .map\n        .read()\n        .unwrap();\n    t.join().unwrap();\n    Regex::new(r\"^a+$\").unwrap();\n}\n";
+        assert_eq!(audit("src/lib.rs", fine), []);
+        let not = "fn a() {\n    m.lock().unwrap().pop().unwrap();\n    Regex::new(&input).unwrap();\n    file.read(&mut buffer).unwrap();\n    path.parent()\n        .unwrap();\n}\n";
+        let lines: Vec<usize> = audit("src/lib.rs", not).iter().map(|f| f.1).collect();
+        assert_eq!(lines, [2, 3, 4, 6]);
+    }
+
+    #[test]
+    fn tells_a_skipped_test_from_a_parameter() {
+        let src = "#[test]\n#[ignore]\nfn a() {}\n#[test] #[ignore = \"needs a network\"] fn b() {}\nfn c(#[ignore] p: P) {}\n#[rstest]\nfn d(\n    #[ignore] p: P,\n) {}\n";
+        assert_eq!(
+            audit("tests/a.rs", src),
+            [
+                ("ignored-test", 2, Level::Block),
+                ("ignored-test", 4, Level::Note)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_reason_does_not_switch_off_an_old_test() {
+        let source = "#[test]\n#[ignore = \"flaky\"]\nfn old() {}\n#[test]\n#[ignore = \"needs a printer\"]\nfn new() {}\n";
+        let change = Change {
+            path: "tests/a.rs".into(),
+            added: vec![2, 4, 5, 6],
+            ..Change::default()
+        };
+        let (mut old, mut out) = (OldLines::default(), Vec::new());
+        let lines = lex::scan(source);
+        rust_file("tests/a.rs", &change, &lines, source, &mut old, &mut out);
+        let found: Vec<_> = out.iter().map(|f| (f.line, f.level)).collect();
+        assert_eq!(found, [(2, Level::Block), (5, Level::Note)]);
+    }
+
+    #[test]
+    fn knows_where_tests_live() {
+        for path in [
+            "src/server/test.rs",
+            "crates/test-utils/src/lib.rs",
+            "parser-tests/src/run.rs",
+            "src/test_helpers.rs",
+            "src/json_test.rs",
+            "build.rs",
+        ] {
+            assert!(is_test_path(path), "{path}");
+        }
+        for path in ["src/latest.rs", "src/contest/a.rs", "src/testimony.rs"] {
+            assert!(!is_test_path(path), "{path}");
+        }
+        // Lints and `unsafe` in tests are worth a look, and no more.
+        let src = "#[allow(dead_code)]\nfn a() { unsafe { f() } }\n";
+        let found = audit("tests/a.rs", src);
+        assert!(found.len() == 2 && found.iter().all(|f| f.2 == Level::Note));
+    }
+
+    #[test]
+    fn moved_code_is_not_new() {
+        let folder = std::env::temp_dir().join(format!("rustsure-moved-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let new = "pub fn a() {\n    x.unwrap();\n    x.unwrap();\n    unsafe { f() }\n}\n";
+        std::fs::write(folder.join("new.rs"), new).unwrap();
+        let blamed = |removed: &[&str]| {
+            let gone = Change {
+                path: "old.rs".into(),
+                removed: removed.iter().map(|line| line.to_string()).collect(),
+                ..Change::default()
+            };
+            let come = Change {
+                path: "new.rs".into(),
+                is_new: true,
+                ..Change::default()
+            };
+            let diff = Diff {
+                base: "HEAD".into(),
+                changes: vec![gone, come],
+            };
+            let found = run(&folder, &diff);
+            found.iter().map(|f| f.line).collect::<Vec<_>>()
+        };
+        // One of the two was there before, the other one is new.
+        assert_eq!(blamed(&["  x.unwrap();", "  unsafe { f() }"]), [3]);
+        // The block lost its explanation on the way.
+        let lost = ["// SAFETY: checked", "unsafe { f() }"];
+        assert_eq!(blamed(&lost), [2, 3, 4]);
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

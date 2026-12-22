@@ -13,6 +13,8 @@ pub struct Line {
     pub comment: String,
     pub in_test: bool,
     pub in_async: bool,
+    /// Inside `quote!`: code that a macro writes into other projects.
+    pub in_quote: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -154,7 +156,18 @@ enum Region {
     Test,
     Async,
     Sync,
+    Quote,
 }
+
+/// What starts a thread or a place where blocking is allowed. A task takes a future,
+/// so `spawn` with a closure is always a thread.
+const MAY_BLOCK: &[&str] = &[
+    "spawn_blocking(",
+    "block_in_place(",
+    "thread::spawn(",
+    "spawn(move |",
+    "spawn(|",
+];
 
 fn mark_regions(lines: &mut [Line]) {
     let mut depth = 0usize;
@@ -165,6 +178,8 @@ fn mark_regions(lines: &mut [Line]) {
         let code = line.code.clone();
         let mut test = open.iter().any(|(r, _)| *r == Region::Test);
         let mut in_async = is_async(&open);
+        let quote = |open: &[(Region, usize)]| open.iter().any(|(r, _)| *r == Region::Quote);
+        let mut in_quote = quote(&open);
 
         let bytes = code.as_bytes();
         for i in 0..bytes.len() {
@@ -183,9 +198,10 @@ fn mark_regions(lines: &mut [Line]) {
                     || rest.starts_with("async |")
                 {
                     pending.push(Region::Async);
-                } else if rest.starts_with("spawn_blocking(")
-                    || rest.starts_with("block_in_place(")
-                    || rest.starts_with("thread::spawn(")
+                } else if rest.starts_with("quote!") || rest.starts_with("quote_spanned!") {
+                    pending.push(Region::Quote);
+                    in_quote = true;
+                } else if MAY_BLOCK.iter().any(|call| rest.starts_with(call))
                     || (rest.starts_with("fn ") && !code[..i].contains("async"))
                 {
                     pending.push(Region::Sync);
@@ -199,9 +215,12 @@ fn mark_regions(lines: &mut [Line]) {
                     }
                     test |= open.iter().any(|(r, _)| *r == Region::Test);
                     in_async |= is_async(&open);
+                    in_quote |= quote(&open);
                 }
                 b'}' => {
                     open.retain(|(_, d)| *d < depth);
+                    // `quote!(...)` without a brace of its own ends with its block.
+                    pending.retain(|region| *region != Region::Quote);
                     depth = depth.saturating_sub(1);
                 }
                 // `#[cfg(test)] use foo;` or a trait method without a body.
@@ -210,17 +229,15 @@ fn mark_regions(lines: &mut [Line]) {
             }
         }
         line.in_test = test || pending.contains(&Region::Test);
-        line.in_async = in_async
-            && !code.contains("spawn_blocking(")
-            && !code.contains("block_in_place(")
-            && !code.contains("thread::spawn(");
+        line.in_async = in_async && !MAY_BLOCK.iter().any(|call| code.contains(call));
+        line.in_quote = in_quote || pending.contains(&Region::Quote);
     }
 }
 
 fn is_async(open: &[(Region, usize)]) -> bool {
     open.iter()
         .rev()
-        .find(|(r, _)| *r != Region::Test)
+        .find(|(r, _)| matches!(r, Region::Async | Region::Sync))
         .is_some_and(|(r, _)| *r == Region::Async)
 }
 
@@ -266,5 +283,19 @@ mod tests {
         assert!(flags[5]);
         assert!(!flags[7]);
         assert!(!flags[11]);
+    }
+
+    #[test]
+    fn a_thread_of_its_own_may_block() {
+        let src = "async fn a() {\n  builder.name(n)\n    .spawn(move || {\n      y();\n    });\n  z();\n  set.spawn(async move {\n    y();\n  });\n}";
+        let flags: Vec<bool> = scan(src).iter().map(|l| l.in_async).collect();
+        assert!(!flags[3] && flags[5] && flags[7]);
+    }
+
+    #[test]
+    fn knows_code_that_a_macro_writes() {
+        let src = "fn a() {\n  quote! {\n    x\n  }\n}\nfn b() { quote!(y) }\nfn c() {}";
+        let flags: Vec<bool> = scan(src).iter().map(|l| l.in_quote).collect();
+        assert_eq!(flags, [false, true, true, true, false, true, false]);
     }
 }

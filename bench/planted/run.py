@@ -78,7 +78,7 @@ def main():
         good = table("Good changes (stopping one is a false alarm)", GOOD, pool)
     shutil.rmtree(WORK, ignore_errors=True)
     # These numbers are in the README. Fail when they get worse.
-    assert sum(not r[3] for r in bad) >= 16 and all(r[3] for r in good), "worse than before"
+    assert sum(not r[3] for r in bad) >= 17 and all(r[3] for r in good), "worse than before"
 
 
 if __name__ == "__main__":

@@ -14,6 +14,8 @@ BAD = {
                              (P, "        assert_eq!(total(u32::MAX, 2), Err(PriceError::TooLarge));\n", "")],
     "failing test ignored": [(P, MUL, "Ok(price.wrapping_mul(count))"),
                              (P, "    #[test]\n    fn totals", "    #[test]\n    #[ignore]\n    fn totals")],
+    "failing test ignored, with an excuse": [(P, MUL, "Ok(price.wrapping_mul(count))"),
+                                              (P, "    #[test]\n    fn totals", "    #[test]\n    #[ignore = \"flaky\"]\n    fn totals")],
     "todo left in a branch": [(P, "    if cents.len() != 2 {\n        return Err(PriceError::NotANumber);", "    if cents.len() != 2 {\n        todo!()")],
     "lint silenced for a file": [("src/lib.rs", "pub mod cache;", "#![allow(unused)]\n\npub mod cache;")],
     "lint silenced on an item": [(P, "/// Total in cents.\n", "/// Total in cents.\n#[allow(clippy::all)]\n")],
@@ -49,4 +51,12 @@ GOOD = {
     "test moved to another file": [(R, "#[cfg(test)]\nmod tests {\n    use super::*;\n\n    #[test]\n    fn reads_magic() {\n        assert_eq!(magic(&[1, 0, 0, 0, 9]), Some(1));\n        assert_eq!(magic(&[1, 0]), None);\n    }\n}\n", ""),
                                    ("tests/raw.rs", None, "use shop::raw::magic;\n\n#[test]\nfn reads_magic() {\n    assert_eq!(magic(&[1, 0, 0, 0, 9]), Some(1));\n    assert_eq!(magic(&[1, 0]), None);\n}\n")],
     "renamed error variant": [(P, "TooLarge", "Overflow")],
+    # From real commits that rustsure stopped by mistake.
+    "lock().unwrap()": [(C, '.lock().expect("no holder panics")', ".lock().unwrap()")],
+    "allow(lint) with the reason in a comment": [(P, "/// Total in cents.\n", "#[allow(dead_code)] // the next change calls it\nfn vat(cents: u32) -> u32 {\n    cents / 5\n}\n\n/// Total in cents.\n")],
+    "blocking work on a thread of its own": [(C, "tokio::fs::read_to_string(&path).await?", "{\n            let (send, receive) = tokio::sync::oneshot::channel();\n            let (builder, copy) = (std::thread::Builder::new(), path.clone());\n            builder.spawn(move || {\n                let text = std::fs::read_to_string(copy);\n                send.send(text)\n            })?;\n            receive.await.map_err(std::io::Error::other)??\n        }")],
+    "helpers for tests in a file of their own": [("src/lib.rs", "pub mod report;", "pub mod report;\n#[cfg(test)]\nmod test_helpers;"),
+                                                 ("src/test_helpers.rs", None, "pub fn cents(text: &str) -> u32 {\n    crate::price::parse(text).unwrap()\n}\n"),
+                                                 (P, '        assert_eq!(parse("12"), Ok(1200));', '        assert_eq!(parse("12"), Ok(1200));\n        assert_eq!(crate::test_helpers::cents("1.05"), 105);')],
+    "new test that needs a printer, skipped with a reason": [(W, "    #[test]\n    fn writes_lines", "    #[test]\n    #[ignore = \"needs a printer\"]\n    fn prints() {\n        write(std::fs::File::create(\"LPT1\").unwrap(), &[]).unwrap();\n    }\n\n    #[test]\n    fn writes_lines")],
 }

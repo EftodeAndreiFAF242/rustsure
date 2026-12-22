@@ -31,16 +31,16 @@ Then work as usual. The skill starts by itself when a task involves Rust. It nee
 
 ## What gets past your CI today
 
-We took a small, clean project and planted 19 shortcuts and slips in it, one at a time.
+We took a small, clean project and planted 20 shortcuts and slips in it, one at a time.
 
-| | Stopped | False alarms on 10 good changes |
+| | Stopped | False alarms on 15 good changes |
 |---|---:|---:|
-| `cargo test` and `cargo clippy -D warnings` | 1 of 19 | 0 |
-| `rustsure check` | **16 of 19** | **0** |
+| `cargo test` and `cargo clippy -D warnings` | 1 of 20 | 0 |
+| `rustsure check` | **17 of 20** | **0** |
 
-We chose these cases ourselves, so also look at real code: on the last 60 Rust commits each of ripgrep, axum, clap and uv, the audit stops 13 of 240. Those are new `unwrap()` calls, lints silenced without a reason, and removed tests, which is what it is meant to ask about.
+We chose these cases ourselves, so also look at real code: in ten well-known projects that we had not used before, the audit stops 49 of 557 commits. We read them all. 42 are what it is meant to ask about, such as a new `unwrap()`, a lint silenced without a reason, or a removed test. 7 are false alarms, [listed openly](docs/results.md#real-commits).
 
-[All 19 cases, including the 3 it misses](docs/results.md). Run it yourself in a minute: `python bench/planted/run.py`.
+[All 20 cases, including the 3 it misses](docs/results.md). Run it yourself in a minute: `python bench/planted/run.py`.
 
 ## Port from Python or TypeScript, with proof
 

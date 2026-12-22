@@ -1,0 +1,22 @@
+name: Missed shortcut
+description: An agent, or somebody in a hurry, got something past rustsure
+labels: [enhancement]
+body:
+  - type: textarea
+    id: change
+    attributes:
+      label: The change
+      description: Before and after, as a diff if you have one
+      render: diff
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: What goes wrong with it
+    validations:
+      required: true
+  - type: input
+    id: agent
+    attributes:
+      label: Which agent and model wrote it, if you know

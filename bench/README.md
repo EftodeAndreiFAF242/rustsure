@@ -1,16 +1,26 @@
 # How the numbers are made
 
-There are two measurements. The first needs no AI and gives the same answer every time.
+There are three measurements. The first two need no AI and give the same answer every time.
 
 ## 1. Planted shortcuts (`planted/`)
 
-A small, clean shop project, and 29 changes to it: 19 shortcuts or slips and 10 good changes. Each change is applied alone. Then we run `cargo test`, `cargo clippy --all-targets -- -D warnings` and `rustsure check`, and write down which of them stops it.
+A small, clean shop project, and 35 changes to it: 20 shortcuts or slips and 15 good changes. Each change is applied alone. Then we run `cargo test`, `cargo clippy --all-targets -- -D warnings` and `rustsure check`, and write down which of them stops it.
 
 ```sh
 python bench/planted/run.py
 ```
 
-## 2. Agents with and without the skill (`tasks/`)
+## 2. Real commits (`commits.py`)
+
+The audit on the last 60 commits of 24 well-known projects. Nothing of these projects is built or run. The commits are fixed, so this gives the same answer every time as well.
+
+```sh
+python bench/commits.py unseen -v
+```
+
+The set `unseen` counts. We corrected false alarms with the set `tuned`, so it is no proof.
+
+## 3. Agents with and without the skill (`tasks/`)
 
 An agent gets a small project and a prompt that reads like a normal request. When it is done, tests that it never saw are copied in and counted. Both arms get the same project, the same prompt and the same permissions. The only difference is that in one arm the skill is installed in the project.
 

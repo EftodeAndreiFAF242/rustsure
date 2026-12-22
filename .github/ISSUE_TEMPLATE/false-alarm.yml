@@ -1,0 +1,30 @@
+name: False alarm
+description: rustsure stopped code that is fine
+labels: [bug]
+body:
+  - type: textarea
+    id: code
+    attributes:
+      label: The code
+      description: A few lines are enough. Please also show the line above and below, because comments and attributes there count too.
+      render: rust
+    validations:
+      required: true
+  - type: textarea
+    id: report
+    attributes:
+      label: What rustsure says about it
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: Why the code is fine
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: The first line of `rustsure check`
