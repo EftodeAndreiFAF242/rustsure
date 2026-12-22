@@ -101,10 +101,12 @@ To remove it: `claude plugin uninstall rustsure@rustsure`, or `npx skills remove
 
 ## Port from Python or TypeScript
 
+<p>
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="docs/port-light.svg">
   <img alt="Python: -7 // 2 is -4. Rust: -7 / 2 is -3. It compiles. Clippy is clean. The answer is wrong." src="docs/port-dark.svg" width="100%">
 </picture>
+</p>
 
 Give rustsure a few calls of the old program. It adds unusual input, runs the old program, and writes its real answers down as Rust tests:
 
