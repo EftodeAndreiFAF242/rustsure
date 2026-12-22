@@ -10,7 +10,7 @@
 
 AI agents write Rust that compiles. That is not the same as Rust that works. They silence the lint, delete the test that fails, add `.unwrap()`, and report success.
 
-**rustsure** is a skill that shows Claude Code, Codex, Cursor, Gemini and other agents how to work in Rust, and a small checker that verifies the result. You can also run the checker in CI, where it does not matter who or what wrote the code.
+**rustsure** is a skill that shows Claude Code, Codex, Cursor, Gemini and other agents how to work in Rust, and a small checker that verifies the result. You can also run the checker in CI, where it does not matter who or what wrote the code. It works [with local models](docs/local-models.md) such as Qwen and gpt-oss, too.
 
 ## Install
 
@@ -41,6 +41,40 @@ We took a small, clean project and planted 19 shortcuts and slips in it, one at 
 We chose these cases ourselves, so also look at real code: on the last 60 Rust commits each of ripgrep, axum, clap and uv, the audit stops 13 of 240. Those are new `unwrap()` calls, lints silenced without a reason, and removed tests, which is what it is meant to ask about.
 
 [All 19 cases, including the 3 it misses](docs/results.md). Run it yourself in a minute: `python bench/planted/run.py`.
+
+## Port from Python or TypeScript, with proof
+
+This port looks right, it compiles, and Clippy has nothing to say:
+
+```rust
+pub fn money(x: f64) -> String {
+    let cents = (x * 100.0).round() as i64;
+    // ... puts in the commas ...
+}
+
+pub fn boxes(items: i64, size: i64) -> (i64, i64) {
+    (items / size, items % size) // Python: items // size, items % size
+}
+```
+
+Give rustsure three calls of the old program. It adds unusual input by itself, runs the old program, and writes down what it really answers, as Rust tests:
+
+```console
+$ rustsure original
+21 answers of the original program are now tests in tests/original_behaviour.rs
+
+$ cargo test
+4 of 10 calls differ
+boxes(-7, 2) gives (-3, -1), the original gives (-4, 1)
+boxes(7, -2) gives (-3, 1), the original gives (-4, -1)
+...
+4 of 11 calls differ
+money(0.125) gives "0.13", the original gives "0.12"
+money(-0.5) gives "0.-50", the original gives "-0.50"
+...
+```
+
+No AI writes these tests, so they cannot repeat the mistakes of the agent. A program that deletes files, sends something or uses a database is not run unless you allow it.
 
 ## What it does
 
@@ -120,13 +154,25 @@ After these runs we made one improvement: `rustsure scan` now shows the most com
 
 The tasks are ours and there are only a few of them. [All results, also the bad ones](docs/results.md), and [how we measured](bench/README.md).
 
+## With a model on your own machine
+
+Small models know Rust, but they skip steps that they only read about. So `rustsure drive` leads them: ask the old program, write, check, fix, review. It can start OpenCode, Qwen Code, Codex, Claude Code, Goose and Aider.
+
+```sh
+rustsure drive "Port legacy/invoice.py to Rust, in src/lib.rs" -- opencode run --model ollama/gpt-oss:20b
+```
+
+How much this helps is not measured yet. The [rules for that measurement](bench/README.md#with-a-local-model) are public before the first run, and the numbers will be here, good or bad.
+
+[How to set it up](docs/local-models.md), with the one setting that most people miss.
+
 ## Questions
 
 **Why not only clippy?** rustsure runs clippy. Clippy sees one version of the code, so it cannot know that a test was deleted, and an `#[allow]` tells it to be quiet.
 
 **Can an agent cheat the checker?** It can write a false reason after `rustsure: ok`, or a test that checks nothing. Both are visible in the diff. rustsure makes shortcuts visible; it does not replace review.
 
-**What does it send out?** Nothing. No telemetry, no network calls of its own, no dependencies, about 2,500 lines of Rust you can read, tests included. It runs `cargo` and `git` on your machine, and cargo may download your project's crates.
+**What does it send out?** Nothing. No telemetry, no network calls of its own, no dependencies, about 5,000 lines of code you can read, tests included. It runs `cargo` and `git` on your machine, and cargo may download your project's crates. For a port, `rustsure original` also runs the old program with `python` or `node`.
 
 **Which Rust?** The checker builds with Rust 1.74 and newer. The guides and starters are written for the current stable release and the 2024 edition.
 
