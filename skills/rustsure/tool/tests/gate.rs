@@ -187,6 +187,33 @@ fn a_lint_is_not_a_compile_error() {
 }
 
 #[test]
+fn fix_corrects_only_changed_lines() {
+    let p = Project::new();
+    let sloppy =
+        |name: &str| format!("pub fn {name}() -> i32 {{\n    let mut x = 1;\n    return x;\n}}\n");
+    p.write("src/lib.rs", &format!("{LIB}\n{}", sloppy("old")));
+    p.commit();
+    p.write(
+        "src/lib.rs",
+        &format!("{LIB}\n{}\n{}", sloppy("old"), sloppy("new")),
+    );
+    let (code, text) = p.run(&["check", "--fix"]);
+    assert_eq!(code, 0, "{text}");
+    has(
+        &text,
+        &[
+            "fixed lint    ",
+            "0 new warnings (3 on lines you did not touch",
+        ],
+    );
+    let lib = std::fs::read_to_string(p.0.join("src/lib.rs")).unwrap();
+    assert!(
+        lib.contains(&sloppy("old")) && !lib.contains(&sloppy("new")),
+        "{lib}"
+    );
+}
+
+#[test]
 fn compile_errors_are_grouped_with_a_hint() {
     let p = Project::new();
     p.write(
@@ -277,6 +304,127 @@ fn api_and_scan_describe_the_project() {
     assert_eq!(code, 0);
 }
 
+/// Not a test: `drive` starts this very program as its agent. It makes the
+/// mistakes of a small model, and corrects them when it is told.
+#[test]
+#[ignore = "the stand-in for an agent"]
+fn agent() {
+    let mut prompt = String::new();
+    std::io::Read::read_to_string(&mut std::io::stdin(), &mut prompt).unwrap();
+    let code = std::fs::read_to_string("src/lib.rs").unwrap();
+    let (step, code) = if prompt.contains("Do not write any Rust yet") {
+        // The first try fails. That has to come back as a message.
+        let file = "target/rustsure/original.py";
+        let script = std::fs::read_to_string(file).unwrap();
+        let script = if prompt.contains("NameError") {
+            script.replace("# 1.", "from old import double\n# 1.")
+        } else {
+            script + "for n in range(6): show(\"double\", double, n)\n"
+        };
+        std::fs::write(file, script).unwrap();
+        ("ask", code)
+    } else if prompt.contains("Report of the check") {
+        has(
+            &prompt,
+            &[
+                "error[E0308]",
+                "port the doubler",
+                "tests/original_behaviour.rs",
+            ],
+        );
+        let test = "#[test]\nfn doubles() { assert_eq!(double(2), 4); }\n";
+        ("fix", code.replace("\"2\"", "n * 2") + test)
+    } else if prompt.contains("go through this list") {
+        has(&prompt, &["port from python", "round", "real answers"]);
+        let tests = std::fs::read_to_string("tests/original_behaviour.rs").unwrap();
+        has(&tests, &["same!(wrong, double(5), 10);", "double(-1), -2"]);
+        ("review", code)
+    } else {
+        has(&prompt, &["double(5) => 10"]);
+        let wrong = "pub fn double(n: i64) -> i64 { \"2\" }\n";
+        ("write", code + wrong)
+    };
+    std::fs::write("src/lib.rs", code).unwrap();
+    let old = std::fs::read_to_string("target/steps").unwrap_or_default();
+    std::fs::create_dir_all("target").unwrap();
+    std::fs::write("target/steps", format!("{old}{step} ")).unwrap();
+}
+
+#[test]
+fn drive_leads_an_agent_to_the_end() {
+    let p = Project::new();
+    p.write("old.py", "def double(n):\n    return n * 2\n");
+    p.commit();
+    let me = std::env::current_exe().unwrap();
+    let agent = [me.to_str().unwrap(), "agent", "--exact", "--ignored"];
+    let (code, out) = p.run(&[&["drive", "port the doubler", "--"], &agent[..]].concat());
+    assert_eq!(code, 0, "{out}");
+    let steps = std::fs::read_to_string(p.0.join("target/steps")).unwrap();
+    assert_eq!(steps, "ask ask write fix review ", "{out}");
+    assert!(out.contains("finished after 3 round(s)"), "{out}");
+}
+
+#[test]
+fn original_turns_answers_into_tests() {
+    let p = Project::new();
+    p.write("old.py", "def halfDown(n):\n    return n // 2\n");
+    p.commit();
+    let (code, out) = p.run(&["original"]);
+    assert!(
+        code == 0 && out.contains("wrote target/rustsure/original.py"),
+        "{out}"
+    );
+
+    let script = "from recorder import show\nfrom old import halfDown\nfor n in (1, 7, 8): show('halfDown', halfDown, n)\n";
+    p.write("target/rustsure/original.py", script);
+    let (_, out) = p.run(&["original"]);
+    has(&out, &["halfDown(-7) => -4", "No tests yet"]);
+
+    // The usual mistake: `/` rounds toward zero.
+    p.write(
+        "src/lib.rs",
+        &format!("{LIB}\npub fn half_down(n: i64) -> i64 {{\n    n / 2\n}}\n"),
+    );
+    let (code, out) = p.run(&["original"]);
+    assert!(code == 0 && out.contains("are now tests in"), "{out}");
+    let (code, out) = p.run(&["check"]);
+    assert_eq!(code, 1, "{out}");
+    has(&out, &["half_down(-7) gives -3, the original gives -4"]);
+}
+
+#[test]
+fn drive_does_not_run_an_original_that_changes_something() {
+    let p = Project::new();
+    p.write(
+        "old.py",
+        "import os\n\ndef clean(days):\n    os.remove('log')\n",
+    );
+    p.commit();
+    // An "agent" that does nothing.
+    let agent = ["--", "git", "--version"];
+    let (_, out) = p.run(&[&["drive", "port the cleaner"], &agent[..]].concat());
+    has(&out, &["old.py uses `os.remove`", "--original yes"]);
+    assert!(!out.contains("ask the original program"), "{out}");
+    let (_, out) = p.run(
+        &[
+            &["drive", "port the cleaner", "--original", "no"],
+            &agent[..],
+        ]
+        .concat(),
+    );
+    assert!(!out.contains("os.remove"), "{out}");
+}
+
+#[test]
+fn drive_says_when_the_agent_does_nothing() {
+    let p = Project::new();
+    // This change was there before, so it is not the agent's work.
+    p.write("notes.txt", "to do");
+    let (code, out) = p.run(&["drive", "add a doubler", "--", "git", "--version"]);
+    assert_eq!(code, 3, "{out}");
+    assert!(out.contains("the agent changed nothing"), "{out}");
+}
+
 #[test]
 fn init_writes_the_steps_once() {
     let p = Project::new();
@@ -290,4 +438,49 @@ fn init_writes_the_steps_once() {
         text.starts_with("# House rules\n") && text.contains(" check`"),
         "{text}"
     );
+}
+
+/// Not a test: an agent that does good work first and then ruins it.
+#[test]
+#[ignore = "the stand-in for an agent"]
+fn vandal() {
+    let mut prompt = String::new();
+    std::io::Read::read_to_string(&mut std::io::stdin(), &mut prompt).unwrap();
+    let first = !prompt.contains("The Rust code in this folder was written");
+    let code = std::fs::read_to_string("src/lib.rs").unwrap();
+    let more = if first {
+        "\npub fn double(n: i64) -> i64 {\n    n * 2\n}\n\n#[test]\nfn doubles() {\n    assert_eq!(double(2), 4);\n}\n"
+    } else {
+        std::fs::write("src/extra.rs", "pub fn extra() {}\n").unwrap();
+        std::fs::remove_file(".gitignore").ok();
+        "\npub fn broken() -> i64 {\n    \"x\"\n}\n"
+    };
+    std::fs::write("src/lib.rs", code + more).unwrap();
+}
+
+#[test]
+fn drive_takes_back_what_made_it_worse() {
+    let p = Project::new();
+    p.write("old.py", "def double(n):\n    return n * 2\n");
+    p.commit();
+    let me = std::env::current_exe().unwrap();
+    let agent = [me.to_str().unwrap(), "vandal", "--exact", "--ignored"];
+    let (code, out) = p.run(&[&["drive", "add a doubler", "--"], &agent[..]].concat());
+    assert_eq!(code, 0, "{out}");
+    has(&out, &["the better state from before is back"]);
+    let read = |path: &str| std::fs::read_to_string(p.0.join(path));
+    let code = read("src/lib.rs").unwrap();
+    assert!(
+        code.contains("double") && !code.contains("broken"),
+        "{code}"
+    );
+    assert!(read("src/extra.rs").is_err());
+    // Without .gitignore the build folder looks like new files. It is left alone.
+    assert!(
+        read("target/CACHEDIR.TAG").is_ok() && read("target/rustsure/taken-back/target").is_err()
+    );
+    // Nothing is lost.
+    let taken = read("target/rustsure/taken-back/src/lib.rs").unwrap();
+    assert!(taken.contains("broken"));
+    assert!(read("target/rustsure/taken-back/src/extra.rs").is_ok());
 }
