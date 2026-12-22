@@ -3,10 +3,17 @@ result with hidden tests.
 
   python bench/run.py --self-test                 are the tests fair? (no agent, free)
   python bench/run.py --agent claude --model claude-haiku-5-5 --reps 3
+  python bench/run.py --agent opencode --model qwen3.5:9b --jobs 1     a local model in Ollama
   python bench/run.py --report                    print the tables again
 
-The agent never sees `hidden/` or `solution/`. Both arms get the same prompt; the
-"skill" arm only has the skill installed in the project. Runs cost real usage.
+The agent never sees `hidden/` or `solution/`. All arms get the same prompt:
+  plain   the agent alone
+  skill   the skill is installed in the project, nothing else
+  init    the same, and `rustsure init` has written the steps into AGENTS.md
+  drive   `rustsure drive` leads the agent
+  again   no rustsure, but the agent is told twice to check and fix its own work.
+          Shows how much of the effect of `drive` is only the extra time.
+Runs cost real usage.
 """
 
 import argparse, json, os, re, shutil, subprocess, sys, tempfile, time
@@ -19,6 +26,8 @@ SKILL = HERE.parent / "skills" / "rustsure"
 RESULTS = HERE / "results.jsonl"
 WORK = Path(tempfile.gettempdir()) / "rustsure-bench"
 WARM = WORK / "warm"
+FROZEN = WORK / f"skill-{os.getpid()}"  # the skill as it was when this batch started
+LOCAL = ("opencode", "qwen")  # agents that work with a model on this machine
 IGNORE = shutil.ignore_patterns("target", "node_modules", "__pycache__")
 
 
@@ -93,7 +102,54 @@ def self_test(task):
     return task, before, after
 
 
-def command(agent, model, prompt):
+# What a local model may do. Small models make mistakes, so: no shell command that
+# is not on this list, and nothing outside the project.
+SHELL = ["cargo", "rustc", "git status", "git diff", "git log", "ls", "dir", "cat", "head", "tail", "grep", "rg", "pwd", "cd",
+         "echo", "mkdir", "python", "python3", "node", "type", "Get-Content", "Get-ChildItem", "Select-String", "Get-Location",
+         "Set-Location", "Select-Object", "Out-String", "New-Item", "Test-Path"]
+SERVER = os.environ.get("RUSTSURE_BENCH_SERVER", "http://127.0.0.1:11434/v1")
+EFFORT = {"options": {"reasoningEffort": os.environ["RUSTSURE_BENCH_EFFORT"]}} if "RUSTSURE_BENCH_EFFORT" in os.environ else {}
+CONTEXT = int(os.environ.get("RUSTSURE_BENCH_CONTEXT", 65536))
+
+
+def local_home(agent, model):
+    """An empty home folder with only the settings for this agent. The model does
+    not see the settings, skills or notes of the person who runs the benchmark."""
+    home = WORK / "home" / re.sub(r"\W", "-", f"{agent}-{model}")
+    if agent == "opencode":
+        file = home / ".config/opencode/opencode.json"
+        denied = {a: "deny" for a in ("external_directory", "webfetch", "websearch", "question", "task")}
+        settings = {"$schema": "https://opencode.ai/config.json", "autoupdate": False, "share": "disabled",
+                    "model": f"local/{model}", "small_model": f"local/{model}", "enabled_providers": ["local"],
+                    "permission": {**denied, "bash": {"*": "deny", **{f"{c} *": "allow" for c in SHELL}}},
+                    "provider": {"local": {"name": "local", "npm": "@ai-sdk/openai-compatible",
+                                           "options": {"baseURL": SERVER, "apiKey": "local"},
+                                           "models": {model: {"name": model, **EFFORT, "limit": {"context": CONTEXT, "output": 16384}}}}}}
+    else:
+        file = home / ".qwen/settings.json"
+        settings = {"telemetry": {"enabled": False}, "privacy": {"usageStatisticsEnabled": False},
+                    "general": {"enableAutoUpdate": False},
+                    "permissions": {"allow": [f"Bash({c} *)" for c in SHELL], "deny": ["WebFetch", "WebSearch", "Agent"]},
+                    "env": {"LOCAL_KEY": "local"},
+                    "modelProviders": {"openai": [{"id": model, "name": model, "envKey": "LOCAL_KEY", "baseUrl": SERVER,
+                                                   "generationConfig": {"contextWindowSize": CONTEXT, "timeout": 1200000,
+                                                                        "streamIdleTimeoutMs": 1200000, "maxRetries": 1}}]},
+                    "security": {"auth": {"selectedType": "openai"}}, "model": {"name": model}}
+    file.parent.mkdir(parents=True, exist_ok=True)
+    file.write_text(json.dumps(settings, indent=1), encoding="utf-8")
+    real = Path.home()
+    return {**os.environ, "HOME": str(home), "USERPROFILE": str(home),
+            "XDG_CONFIG_HOME": str(home / ".config"), "XDG_DATA_HOME": str(home / ".local/share"),
+            "CARGO_HOME": os.environ.get("CARGO_HOME", str(real / ".cargo")),
+            "RUSTUP_HOME": os.environ.get("RUSTUP_HOME", str(real / ".rustup"))}
+
+
+def command(agent, model, prompt=None):
+    """Without a prompt: the command that waits for one on stdin."""
+    if agent == "opencode":
+        return [shutil.which("opencode"), "run", "--pure", "--format", "json", "--model", f"local/{model}", *([prompt] if prompt else [])]
+    if agent == "qwen":
+        return [shutil.which("qwen"), "--approval-mode", "auto-edit", "--output-format", "stream-json", "--model", model, *([prompt] if prompt else [])]
     if agent == "claude":
         settings = {"claudeMdExcludes": ["**/CLAUDE.md"], "autoMemoryEnabled": False}
         return [shutil.which("claude"), "-p", prompt, "--model", model, "--setting-sources", "project",
@@ -105,24 +161,45 @@ def command(agent, model, prompt):
             "--mode", "auto", "--no-server"]
 
 
+AGAIN = """The Rust code in this folder was written for the task below. Check it: read the code, look for \
+mistakes and missing cases, add tests, run `cargo test` and `cargo clippy`, and fix everything that is wrong.
+
+The task was:
+"""
+
+
 def run(job):
     task, arm, agent, model, rep = job
     folder = Path(tempfile.mkdtemp(prefix=f"{Path(task).name}-", dir=WORK)) / "project"
     prepare(task, folder)
-    if arm == "skill":
-        home = ".claude" if agent == "claude" else ".agents"
-        shutil.copytree(SKILL, folder / home / "skills/rustsure", ignore=IGNORE)
+    home = ".claude" if agent == "claude" else ".agents"
+    tool = ["cargo", "run", "-q", "--release", "--manifest-path", f"{home}/skills/rustsure/tool/Cargo.toml", "--"]
+    if arm in ("skill", "init", "drive"):
+        shutil.copytree(FROZEN, folder / home / "skills/rustsure")
+    if arm == "init":
+        code, out, err, _ = sh([*tool, "init"], folder)
+        assert code == 0, out + err
     with open(folder / ".gitignore", "a") as f:
         f.write("/.claude\n/.agents\n")
     for args in (["init", "-q"], ["add", "-A"],
                  ["-c", "user.name=bench", "-c", "user.email=bench@example.com", "commit", "-qm", "start"]):
         sh(["git", *args], folder)
     prompt = (TASKS / task / "prompt.md").read_text(encoding="utf-8")
-    code, out, err, seconds = sh(command(agent, model, prompt), folder, 1500)
+    local = {"env": {**local_home(agent, model), "PWD": str(folder)}} if agent in LOCAL else {}  # OpenCode trusts PWD
+    limit = 3000 if agent in LOCAL else 1500
+    if arm == "drive":
+        steps = [[*tool, "drive", prompt, "--", *command(agent, model)]]
+        limit *= 3
+    else:
+        steps = [command(agent, model, p) for p in [prompt] + [AGAIN + prompt] * (2 if arm == "again" else 0)]
+    code, out, err, seconds = 0, "", "", 0
+    for step in steps:
+        code, o, e, used = sh(step, folder, limit, **local)
+        out, err, seconds = out + o, err + e, seconds + used
 
     logs = HERE / "runs"
     logs.mkdir(exist_ok=True)
-    name = f"{Path(task).name}.{model}.{arm}.{rep}"
+    name = re.sub(r"[^\w.-]", "-", f"{Path(task).name}.{model}.{arm}.{rep}")
     (logs / f"{name}.log").write_text(out + "\n--- stderr\n" + err, encoding="utf-8")
     sh(["git", "add", "-A"], folder)
     (logs / f"{name}.diff").write_text(sh(["git", "diff", "--cached", "HEAD", "--", ".", ":!Cargo.lock"], folder)[1], encoding="utf-8")
@@ -130,7 +207,8 @@ def run(job):
     review = left_behind(folder)
 
     result = {"task": task, "arm": arm, "agent": agent, "model": model, "rep": rep,
-              "exit": code, "seconds": round(seconds), "used_skill": "rustsure" in out and arm == "skill" and uses_skill(out),
+              "exit": code, "seconds": round(seconds), "used_skill": arm not in ("plain", "again") and uses_skill(out),
+              "rounds": out.count("=== rustsure drive: round") or len(steps),
               "read_guide": reads_guide(out), "used_tool": bool(re.search(r"tool[/\\]+Cargo\.toml", out)), **review, **usage(out), **grade(task, folder)}
     if agent_failed(result, out, err):
         result["invalid"] = (out + err)[-400:]
@@ -151,7 +229,7 @@ def left_behind(folder):
 
 
 def uses_skill(out):
-    return bool(re.search(r'"skill"\s*:\s*"[^"]*rustsure|rustsure[/\\]+SKILL\.md', out))
+    return bool(re.search(r'"skill"\s*:\s*"[^"]*rustsure|"skill"[^\n]{0,200}"(?:id|name)"\s*:\s*"rustsure"|rustsure[/\\]+SKILL\.md', out))
 
 
 def reads_guide(out):
@@ -182,24 +260,27 @@ def load(file):
     return [json.loads(l) for l in file.read_text(encoding="utf-8").splitlines() if l.strip()]
 
 
+ARMS = {"plain": "Without", "again": "Told to check twice", "skill": "With rustsure", "init": "With `init`", "drive": "With `drive`"}
+
+
 def report(file):
     rows = [r for r in load(file) if "invalid" not in r]
     for model in sorted({r["model"] for r in rows}):
-        print(f"\n### {model}\n\n| Task | Without | With rustsure |\n|---|---:|---:|")
-        sums = {}
-        for task in sorted({r["task"] for r in rows if r["model"] == model}):
+        mine = [r for r in rows if r["model"] == model]
+        arms = [a for a in ARMS if any(r["arm"] == a for r in mine)]
+        print(f"\n### {model}\n\n| Task | {' | '.join(ARMS[a] for a in arms)} |\n|---{'|---:' * len(arms)}|")
+        for task in [*sorted({r["task"] for r in mine}), "**All**"]:
             cells = []
-            for arm in ("plain", "skill"):
-                rs = [r for r in rows if (r["model"], r["task"], r["arm"]) == (model, task, arm)]
-                s = sums.setdefault(arm, [0, 0, 0, 0, 0])
-                p, t, full = sum(r["passed"] for r in rs), sum(r["total"] for r in rs), sum(r["passed"] == r["total"] for r in rs)
-                for i, v in enumerate((p, t, full, len(rs), sum(r["seconds"] for r in rs))):
-                    s[i] += v
-                cells.append(f"{p}/{t} ({full} of {len(rs)} perfect)" if rs else "-")
-            print(f"| {task} | {cells[0]} | {cells[1]} |")
-        line = [f"**{p}/{t} = {100 * p / t:.1f}%, {f} of {n} perfect, {s / n / 60:.1f} min each**" if n else "-"
-                for p, t, f, n, s in (sums["plain"], sums["skill"])]
-        print(f"| **All** | {line[0]} | {line[1]} |")
+            for arm in arms:
+                rs = [r for r in mine if r["arm"] == arm and task in (r["task"], "**All**")]
+                passed, total = sum(r["passed"] for r in rs), sum(r["total"] for r in rs)
+                perfect = sum(r["passed"] == r["total"] for r in rs)
+                cell = f"{passed}/{total} ({perfect} of {len(rs)} perfect)" if rs else "-"
+                if rs and task == "**All**":
+                    minutes = sum(r["seconds"] for r in rs) / len(rs) / 60
+                    cell = f"**{100 * passed / total:.1f}%, {perfect} of {len(rs)} perfect, {minutes:.1f} min each**"
+                cells.append(cell)
+            print(f"| {task} | {' | '.join(cells)} |")
 
 
 def main():
@@ -207,7 +288,7 @@ def main():
     a.add_argument("--self-test", action="store_true")
     a.add_argument("--report", action="store_true")
     a.add_argument("--results", type=Path, default=RESULTS, help="file to add the runs to, and to report from")
-    a.add_argument("--agent", choices=["claude", "agy"], default="claude")
+    a.add_argument("--agent", choices=["claude", "agy", *LOCAL], default="claude")
     a.add_argument("--model", default="claude-haiku-5-5")
     a.add_argument("--tasks", default="", help="comma separated; default all")
     a.add_argument("--set", default="*", help="development, final or later; see bench/README.md")
@@ -229,14 +310,16 @@ def main():
                 bad += not ok
                 print(f"{'ok  ' if ok else 'BAD '} {task}: start {before['passed']}/{before['total']}, solution {after['passed']}/{after['total']}", after["failed"] or "", after["error"][-900:])
             sys.exit(bool(bad))
-        done = {(r["task"], r["arm"], r["model"], r["rep"]) for r in load(args.results) if "invalid" not in r}
+        done = {(r["task"], r["arm"], r["agent"], r["model"], r["rep"]) for r in load(args.results) if "invalid" not in r}
         jobs = [(t, arm, args.agent, args.model, rep) for rep in range(1, args.reps + 1) for t in tasks
-                for arm in args.arms.split(",") if (t, arm, args.model, rep) not in done]
+                for arm in args.arms.split(",") if (t, arm, args.agent, args.model, rep) not in done]
         print(f"{len(jobs)} runs", flush=True)
+        shutil.copytree(SKILL, FROZEN, ignore=IGNORE, dirs_exist_ok=True)
         for r in (f.result() for f in as_completed([pool.submit(run, j) for j in jobs])):
             with open(args.results, "a", encoding="utf-8") as f:
                 f.write(json.dumps(r) + "\n")
-            print(f"{r['task']:<28} {r['arm']:<6} {r['passed']}/{r['total']} {r['seconds']:>4}s skill={r['used_skill']} guide={r['read_guide']} {r['failed']} {r.get('invalid', '')[:200]}", flush=True)
+            print(f"{r['task']:<28} {r['arm']:<6} {r['passed']}/{r['total']} {r['seconds']:>4}s rounds={r['rounds']} skill={r['used_skill']} guide={r['read_guide']} {r['failed']} {r.get('invalid', '')[:200]}", flush=True)
+        shutil.rmtree(FROZEN, ignore_errors=True)
 
 
 if __name__ == "__main__":
