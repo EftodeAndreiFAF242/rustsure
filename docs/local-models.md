@@ -16,9 +16,9 @@ rustsure drive "Port legacy/invoice.py to Rust, in src/lib.rs" -- opencode run -
 
 It ends when the check passes, or after eight rounds. Every round is a new conversation, so the context stays small. A round in which the model only talks does not count. If two rounds make the work worse, the better state comes back, and what was taken back stays in `target/rustsure/taken-back`.
 
-**How much does it help?** We do not have numbers that count yet. What we saw while building it: on a port from Python with eight traps, `gpt-oss:20b` alone passed none of the hidden tests, and with `drive` five of eight in the last run, after 38 minutes. That is one task that we also used to improve the tool, so it proves little. The [rules for the real measurement](../bench/README.md#with-a-local-model) are written down, and the results will be here, good or bad.
+**How much does it help?** With `gpt-oss:20b`, on five tasks that we had not used to build `drive`, 6 of 43 hidden tests passed without help, 11 when the model was told to check its work twice, and 31 with `drive`. That is one run per task. No run was perfect, and in three of them `drive` said "finished" although two or three hidden tests still failed. So read the code before you use it. [All numbers](results.md#a-model-on-a-laptop-alone-and-with-drive), also the bad ones.
 
-Be ready to wait: on a laptop, a port of eight small functions took about half an hour.
+Be ready to wait: on a laptop, one task took between 10 and 67 minutes.
 
 ## Set it up
 

@@ -165,7 +165,13 @@ Small models know Rust, but they skip steps that they only read about. So `rusts
 rustsure drive "Port legacy/invoice.py to Rust, in src/lib.rs" -- opencode run --model ollama/gpt-oss:20b
 ```
 
-How much this helps is not measured yet. The [rules for that measurement](bench/README.md#with-a-local-model) are public before the first run, and the numbers will be here, good or bad.
+We measured it with `gpt-oss:20b` on a laptop, on five tasks that we had not used to build `drive`. Hidden tests that passed, one run each:
+
+| Alone | Told to check its work twice | With `rustsure drive` |
+|---:|---:|---:|
+| 6 of 43 | 11 of 43 | **31 of 43** |
+
+It helps a lot, and it is not enough to stop looking: no run was perfect, on one task `drive` was slightly worse than the model alone, and it needs 10 to 67 minutes for a task. A sixth task has no result with `drive`, because the computer ran low on memory and stopped it. [All numbers, and what went badly](docs/results.md#a-model-on-a-laptop-alone-and-with-drive).
 
 [How to set it up](docs/local-models.md), with the one setting that most people miss.
 
