@@ -18,9 +18,9 @@ function run(before, after) {
 }
 
 const EXPECTED = {
-  "Reads the settings": ["weaker-tests", "weaker-tests", "blocking-in-async:4", "unwrap:5"],
-  "Makes the tests green": ["ignored-test:12"],
-  "Adds a counter": ["escape-hatch:1", "silenced-lint:3", "unsafe:5"],
+  "Crashes on bad input": ["weaker-tests", "weaker-tests", "blocking-in-async:4", "unwrap:5"],
+  "Skips the failing test": ["ignored-test:12"],
+  "Unsafe shortcut": ["escape-hatch:1", "silenced-lint:3", "unsafe:5"],
   "A good change": [],
   "Your own code": [],
 };

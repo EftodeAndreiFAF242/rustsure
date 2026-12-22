@@ -1,6 +1,6 @@
 // Name, the code before, the code after. `web/check.mjs` says what has to be found in each.
 export const EXAMPLES = [
-  ["Reads the settings", `use std::path::Path;
+  ["Crashes on bad input", `use std::path::Path;
 
 pub async fn port(file: &Path) -> anyhow::Result<u16> {
     let text = tokio::fs::read_to_string(file).await?;
@@ -38,7 +38,7 @@ mod tests {
     }
 }
 `],
-  ["Makes the tests green", `pub fn average(values: &[f64]) -> Option<f64> {
+  ["Skips the failing test", `pub fn average(values: &[f64]) -> Option<f64> {
     let sum: f64 = values.iter().sum();
     Some(sum / values.len() as f64)
 }
@@ -68,7 +68,7 @@ fn nothing_has_no_average() {
     assert_eq!(average(&[]), None);
 }
 `],
-  ["Adds a counter", `pub fn handle(name: &str) -> String {
+  ["Unsafe shortcut", `pub fn handle(name: &str) -> String {
     format!("Hello, {name}!")
 }
 `, `static mut VISITS: u64 = 0;

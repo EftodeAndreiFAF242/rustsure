@@ -46,7 +46,7 @@ const RULES: &[Rule] = &[
         name: "unwrap",
         level: Level::Block,
         needles: &[".unwrap()", ".unwrap_unchecked()", ".unwrap_err()"],
-        why: "panics on the unhappy path; return an error with `?`, or use `.expect(\"why this cannot fail\")` if it truly cannot",
+        why: "panics when this fails; return an error with `?`, or use `.expect(\"why this cannot fail\")` if it truly cannot",
     },
     Rule {
         name: "escape-hatch",
@@ -107,6 +107,12 @@ pub fn run(root: &Path, diff: &Diff) -> Vec<Finding> {
     })
 }
 
+/// "1 test", "2 tests".
+pub fn counted(count: usize, thing: &str) -> String {
+    let s = if count == 1 { "" } else { "s" };
+    format!("{count} {thing}{s}")
+}
+
 /// The same without a disk: `read` gives the current text of a file. The page in `web/`
 /// uses it.
 pub fn run_on(diff: &Diff, read: impl Fn(&Path) -> String) -> Vec<Finding> {
@@ -135,8 +141,9 @@ pub fn run_on(diff: &Diff, read: impl Fn(&Path) -> String) -> Vec<Finding> {
                 path: balance.path.clone(),
                 line: 0,
                 why: format!(
-                    "{} {what}(s) removed and {} added; if the behaviour changed on purpose, say so and pass --allow-fewer-tests",
-                    balance.removed, balance.added
+                    "{} removed and {} added; if the behaviour changed on purpose, say so and pass --allow-fewer-tests",
+                    counted(balance.removed, what),
+                    balance.added
                 ),
             });
         }
@@ -322,7 +329,7 @@ fn rust_file(
                 add(
                     Level::Block,
                     "blocking-in-async",
-                    format!("`{}` stops a runtime thread and every task on it; use the async version or `spawn_blocking`", call.trim_matches(&['(', '.', ':'][..])),
+                    format!("`{}` holds up every other task on this thread; use the async version or `spawn_blocking`", call.trim_matches(&['(', '.', ':'][..])),
                 );
             }
         }

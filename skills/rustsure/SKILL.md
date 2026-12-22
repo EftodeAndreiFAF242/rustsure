@@ -1,6 +1,6 @@
 ---
 name: rustsure
-description: Write, fix, port and review Rust that is proven to work, not just Rust that compiles. Use this skill for any task that touches .rs files, Cargo.toml or cargo - new Rust services, APIs, CLIs and libraries; borrow checker, lifetime, trait and Send errors; async and tokio; axum, sqlx, clap, serde; unsafe, FFI and embedded; porting Python, TypeScript or JavaScript to Rust; reviewing Rust written by an AI. Also use it when the user picks a language for a new backend or tool and Rust is an option. It ships a small checker that looks up real crate APIs, runs fmt, clippy and tests in one short report, and catches shortcuts such as unwrap, silenced lints and deleted tests.
+description: Write, fix, port and review Rust that is checked, not just Rust that compiles. Use this skill for any task that touches .rs files, Cargo.toml or cargo - new Rust services, APIs, CLIs and libraries; borrow checker, lifetime, trait and Send errors; async and tokio; axum, sqlx, clap, serde; unsafe, FFI and embedded; porting Python, TypeScript or JavaScript to Rust; reviewing Rust written by an AI. Also use it when the user picks a language for a new backend or tool and Rust is an option. It ships a small checker that looks up real crate APIs, runs fmt, clippy and tests in one short report, and catches shortcuts such as unwrap, silenced lints and deleted tests.
 license: MIT OR Apache-2.0
 compatibility: Needs cargo (Rust 1.74 or newer). Git is optional but makes the checks sharper.
 ---

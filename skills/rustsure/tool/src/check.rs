@@ -1,7 +1,7 @@
 //! Runs the gate: format, lints, shortcut audit, tests. Prints a digest short
 //! enough for an agent to read in full.
 
-use crate::audit::{self, Level};
+use crate::audit::{self, counted, Level};
 use crate::git::{self, Diff};
 use crate::github::{self, Mark};
 use crate::json::Json;
@@ -87,10 +87,10 @@ pub fn run(root: &Path, options: &Options) -> Result<ExitCode, String> {
 fn stages(root: &Path, options: &Options, marks: &mut Vec<Mark>) -> Result<Verdict, String> {
     let diff = git::diff(root, options.base.as_deref())?;
     println!(
-        "rustsure {} | {} | {} changed file(s) compared with {}",
+        "rustsure {} | {} | {} compared with {}",
         env!("CARGO_PKG_VERSION"),
         rustc_version(root),
-        diff.changes.len(),
+        counted(diff.changes.len(), "changed file"),
         diff.base
     );
     if diff.changes.is_empty() {
@@ -262,7 +262,8 @@ pub fn fix(root: &Path, options: &Options) -> Result<(), String> {
         if tidy {
             format(root)?;
         }
-        println!("  fixed lint    {count} warning(s), the way Clippy suggests");
+        let warnings = counted(count, "warning");
+        println!("  fixed lint    {warnings}, the way Clippy suggests");
     }
     Ok(())
 }
@@ -360,7 +361,7 @@ fn lint_stage(
         all.into_iter().partition(|d| d.is_error && !only_a_lint(d));
 
     if !errors.is_empty() {
-        println!("  FAIL  lint    {} error(s)", errors.len());
+        println!("  FAIL  lint    {}", counted(errors.len(), "error"));
         print_errors(&errors);
         marks.extend(errors.iter().map(Diagnostic::mark));
         return Ok(Lint::Broken);
@@ -389,8 +390,8 @@ fn lint_stage(
         return Ok(Lint::Clean);
     }
     println!(
-        "  FAIL  lint    {} new warning(s){ignored}{tool}",
-        new.len()
+        "  FAIL  lint    {}{ignored}{tool}",
+        counted(new.len(), "new warning")
     );
     for w in new.iter().take(MAX_WARNINGS) {
         println!("        {}:{}  {}  {}", w.file, w.line, w.code, w.message);
@@ -521,8 +522,8 @@ fn print_errors(errors: &[Diagnostic]) {
 pub fn only_audit(root: &Path, options: &Options) -> Result<ExitCode, String> {
     let diff = git::diff(root, options.base.as_deref())?;
     println!(
-        "{} changed file(s) compared with {}",
-        diff.changes.len(),
+        "{} compared with {}",
+        counted(diff.changes.len(), "changed file"),
         diff.base
     );
     let mut marks = Vec::new();
@@ -553,7 +554,11 @@ fn print_audit(findings: &[audit::Finding]) -> bool {
     let blocking = findings.iter().filter(|f| f.level == Level::Block).count();
     let notes = findings.len() - blocking;
     let status = if blocking == 0 { "ok  " } else { "FAIL" };
-    println!("  {status}  audit   {blocking} shortcut(s), {notes} note(s)");
+    println!(
+        "  {status}  audit   {}, {}",
+        counted(blocking, "shortcut"),
+        counted(notes, "note")
+    );
     let mut explained = BTreeSet::new();
     for f in findings {
         let place = if f.line == 0 {
