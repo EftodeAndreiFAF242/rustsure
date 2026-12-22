@@ -1,0 +1,18 @@
+[package]
+name = "rustsure-web"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "The shortcut audit in a browser"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+
+[profile.release]
+opt-level = "s"
+lto = true
+panic = "abort"
+
+[workspace]
