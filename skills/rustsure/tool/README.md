@@ -4,7 +4,7 @@ A small checker for Rust that was written by an AI agent, or by anybody in a hur
 
 ```console
 $ rustsure check
-rustsure 0.2.1 | rustc 1.100.1 | 3 changed file(s) compared with HEAD
+rustsure 0.3.0 | rustc 1.100.1 | 3 changed file(s) compared with HEAD
   ok    fmt
   FAIL  lint    1 new warning(s)
         src/price.rs:9  clippy::cast_possible_truncation  casting `u64` to `u32` may truncate the value

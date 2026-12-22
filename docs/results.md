@@ -134,7 +134,7 @@ The five final tasks once more with the new version. We had seen these tasks whe
 
 `rustsure audit` on each of the last 60 commits that touch Rust code, in 24 well-known projects:
 
-| Projects | Version 0.2.1 stopped | Now |
+| Projects | Version 0.2.1 | Version 0.3.0 |
 |---|---:|---:|
 | The four that we measured first | 12 of 240 (5%) | 8 of 240 (3%) |
 | Ten more, used to find the false alarms | 84 of 600 (14%) | 56 of 600 (9%) |

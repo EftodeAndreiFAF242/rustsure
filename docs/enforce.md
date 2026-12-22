@@ -11,7 +11,7 @@ The findings appear on the changed lines. GitHub shows at most ten errors and te
 On other CI systems:
 
 ```sh
-git clone --depth 1 --branch v0.2.1 https://github.com/EftodeAndreiFAF242/rustsure /tmp/rustsure
+git clone --depth 1 --branch v0.3.0 https://github.com/EftodeAndreiFAF242/rustsure /tmp/rustsure
 cargo run -q --release --manifest-path /tmp/rustsure/skills/rustsure/tool/Cargo.toml -- check --base origin/main
 ```
 

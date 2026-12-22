@@ -64,5 +64,7 @@ jobs:
           base: HEAD
           command: audit
           args: --dir ${{ runner.temp }}/demo
-      - name: It has to refuse the shortcut
-        run: test "${{ steps.bad.outcome }}" = failure && grep -q 'unwrap' "$RUNNER_TEMP/rustsure.txt"
+      - name: It has to refuse the shortcut, and show it on its line
+        run: |
+          test "${{ steps.bad.outcome }}" = failure
+          grep -q '^::error file=src/lib.rs,line=15,title=rustsure%3A unwrap::' "$RUNNER_TEMP/rustsure.txt"
