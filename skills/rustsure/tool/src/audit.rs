@@ -213,7 +213,10 @@ fn is_test_path(path: &str) -> bool {
     let is_test = |part: &str| {
         let name = part.trim_end_matches(".rs").replace('-', "_");
         let helper = ["test_util", "test_helper", "test_support"];
-        matches!(name.as_str(), "test" | "tests" | "benches" | "examples")
+        matches!(
+            name.as_str(),
+            "test" | "tests" | "benches" | "examples" | "fuzz"
+        ) || name.starts_with("doctest")
             || name.ends_with("_test")
             || name.ends_with("_tests")
             || helper.iter().any(|start| name.starts_with(start))
@@ -272,7 +275,7 @@ fn rust_file(
             None => {}
         }
         if (code.contains("#[allow(") || code.contains("#![allow("))
-            && !line.in_quote
+            && !line.in_macro
             && !gives_reason(lines, i)
         {
             add(
@@ -427,12 +430,22 @@ fn is_sentence(comment: &str) -> bool {
     comment.split_whitespace().count() >= 2
 }
 
-/// Agents comment on everything, so a comment above counts only if it is about the lint.
+/// Agents comment on everything, so a comment above counts only if it is about the lint,
+/// or gives a reason.
 fn is_about(comment: &str, lints: &str) -> bool {
-    let comment = comment.to_ascii_lowercase().replace(' ', "_");
+    let comment = comment.to_ascii_lowercase();
+    let mut words = comment.split(|c: char| !c.is_alphanumeric());
+    if words.any(|word| matches!(word, "because" | "since" | "so")) {
+        return true;
+    }
+    let comment = comment.replace(' ', "_");
     let lints = lints.split(|c: char| !c.is_alphanumeric() && c != '_');
     let mut words = lints
         .filter(|name| !name.is_empty() && *name != "clippy")
+        .map(|name| match name {
+            "deprecated" => "deprecate", // people write "deprecates the old name"
+            _ => name,
+        })
         .chain(["allow", "lint", "clippy"]);
     comment.trim_matches('_').contains('_') && words.any(|word| comment.contains(word))
 }
@@ -648,6 +661,8 @@ mod tests {
             "#[allow(dead_code)] // only the Windows build calls it\nfn a() {}\n",
             "#[allow(\n    clippy::x, // the names come from the C header\n)]\nfn a() {}\n",
             "// We allow the old name for one more release.\n#[allow(deprecated)]\nfn a() {}\n",
+            "// Newer versions deprecate the old name.\n#[allow(deprecated)]\nfn a() {}\n",
+            "// `at` is from char_indices, so it is a boundary.\n#[allow(clippy::string_slice)]\nfn a() {}\n",
             "// too many arguments, but each is used once\n#[inline]\n#[allow(clippy::too_many_arguments)]\nfn a() {}\n",
         ];
         for src in fine {
@@ -717,6 +732,8 @@ mod tests {
             "src/test_helpers.rs",
             "src/json_test.rs",
             "build.rs",
+            "http/fuzz/fuzz_targets/request.rs",
+            "src/doctest_setup.rs",
         ] {
             assert!(is_test_path(path), "{path}");
         }
