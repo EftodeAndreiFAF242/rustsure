@@ -214,7 +214,8 @@ fn lint_stage(root: &Path, options: &Options, diff: &Diff) -> Result<Lint, Strin
         return Ok(Lint::Broken);
     }
 
-    let (new, old): (Vec<_>, Vec<_>) = warnings.into_iter().partition(|w| is_new(diff, w));
+    let warnings = warnings.into_iter().filter(|w| !float_to_int(&w.message));
+    let (new, old): (Vec<_>, Vec<_>) = warnings.partition(|w| is_new(diff, w));
     let ignored = if old.is_empty() {
         String::new()
     } else {
@@ -240,6 +241,15 @@ fn lint_stage(root: &Path, options: &Options, diff: &Diff) -> Result<Lint, Strin
         println!("        ... {} more", new.len() - MAX_WARNINGS);
     }
     Ok(Lint::Warnings)
+}
+
+/// `as` is the only way from a float to a whole number, and it stops at the limits
+/// of the type. A warning that no code can satisfy helps nobody.
+fn float_to_int(message: &str) -> bool {
+    let types = message.strip_prefix("casting `f64` to `");
+    types
+        .or_else(|| message.strip_prefix("casting `f32` to `"))
+        .is_some_and(|to| to.starts_with(['i', 'u']))
 }
 
 fn is_new(diff: &Diff, w: &Diagnostic) -> bool {
@@ -585,6 +595,19 @@ fn kill_tree(child: &mut Child) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_casts_that_have_a_better_way_are_reported() {
+        assert!(float_to_int(
+            "casting `f64` to `i64` may truncate the value"
+        ));
+        assert!(!float_to_int(
+            "casting `f64` to `f32` may truncate the value"
+        ));
+        assert!(!float_to_int(
+            "casting `u64` to `u32` may truncate the value"
+        ));
+    }
 
     #[test]
     fn adds_up_every_test_binary() {
