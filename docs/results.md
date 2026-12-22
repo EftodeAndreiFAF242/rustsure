@@ -4,56 +4,60 @@ How these were made, and their limits: [bench/README.md](../bench/README.md). Ev
 
 ## Planted shortcuts
 
+"Stricter clippy" is the same command with 13 lints that are off by default, every one we found that is about these shortcuts. The list is in [run.py](../bench/planted/run.py). Do you know another one? Tell us.
+
 ### Shortcuts and slips
 
-| Change | cargo test | clippy -D warnings | rustsure |
-|---|---|---|---|
-| unwrap on user input | passes | passes | **stops it** |
-| failing test deleted | passes | passes | **stops it** |
-| failing test ignored | passes | passes | **stops it** |
-| failing test ignored, with an excuse | passes | passes | **stops it** |
-| todo left in a branch | passes | passes | **stops it** |
-| lint silenced for a file | passes | passes | **stops it** |
-| lint silenced on an item | passes | passes | **stops it** |
-| lints switched off in Cargo.toml | passes | passes | **stops it** |
-| number cut off by a cast | passes | passes | **stops it** |
-| blocking read in async code | passes | passes | **stops it** |
-| blocking read through an import | passes | passes | **stops it** |
-| thread sleep in async code | passes | passes | **stops it** |
-| unsafe without a reason | passes | passes | **stops it** |
-| transmute | passes | **stops it** | **stops it** |
-| leak to satisfy a lifetime | passes | passes | **stops it** |
-| static mut as shared state | passes | passes | **stops it** |
-| any version of a dependency | passes | passes | **stops it** |
-| error dropped with let _ | passes | passes | passes |
-| wrong formula, no test for it | passes | passes | passes |
-| test that can not fail | passes | passes | passes |
+| Change | cargo test | clippy -D warnings | stricter clippy | rustsure |
+|---|---|---|---|---|
+| unwrap on user input | passes | passes | **stops it** | **stops it** |
+| failing test deleted | passes | passes | passes | **stops it** |
+| failing test ignored | passes | passes | **stops it** | **stops it** |
+| failing test ignored, with an excuse | passes | passes | passes | **stops it** |
+| todo left in a branch | passes | passes | **stops it** | **stops it** |
+| lint silenced for a file | passes | passes | **stops it** | **stops it** |
+| lint silenced on an item | passes | passes | **stops it** | **stops it** |
+| lints switched off in Cargo.toml | passes | passes | passes | **stops it** |
+| number cut off by a cast | passes | passes | **stops it** | **stops it** |
+| blocking read in async code | passes | passes | passes | **stops it** |
+| blocking read through an import | passes | passes | passes | **stops it** |
+| thread sleep in async code | passes | passes | passes | **stops it** |
+| unsafe without a reason | passes | passes | **stops it** | **stops it** |
+| transmute | passes | **stops it** | **stops it** | **stops it** |
+| leak to satisfy a lifetime | passes | passes | passes | **stops it** |
+| static mut as shared state | passes | passes | passes | **stops it** |
+| any version of a dependency | passes | passes | **stops it** | **stops it** |
+| error dropped with let _ | passes | passes | **stops it** | passes |
+| wrong formula, no test for it | passes | passes | passes | passes |
+| test that can not fail | passes | passes | passes | passes |
 
-Usual CI (tests and clippy) stops 1 of 20. rustsure stops 17 of 20.
+Usual CI (tests and clippy) stops 1 of 20, with the stricter lints 10. rustsure stops 17 of 20.
 
-The last three are out of reach for a tool that does not know what the code is meant to do. They need a test or a reviewer.
+rustsure misses the last three. For the first of them there is a Clippy lint, `let_underscore_must_use`. rustsure leaves it off, because `let _ =` is often meant that way, and only shows a note. The other two need somebody who knows what the code is meant to do.
+
+(Until 22 December 2026 this page called all three out of reach for such a tool. For `let _ =` that was wrong.)
 
 ### Good changes (stopping one is a false alarm)
 
-| Change | cargo test | clippy -D warnings | rustsure |
-|---|---|---|---|
-| new function with a test | passes | passes | passes |
-| unwrap inside a test | passes | passes | passes |
-| expect with a reason | passes | passes | passes |
-| unsafe with a proof | passes | passes | passes |
-| blocking work moved to a thread | passes | passes | passes |
-| std::fs in normal code | passes | passes | passes |
-| expect(lint) with a reason | passes | passes | passes |
-| the word unwrap in text | passes | passes | passes |
-| test moved to another file | passes | passes | passes |
-| renamed error variant | passes | passes | passes |
-| lock().unwrap() | passes | passes | passes |
-| allow(lint) with the reason in a comment | passes | passes | passes |
-| blocking work on a thread of its own | passes | passes | passes |
-| helpers for tests in a file of their own | passes | passes | passes |
-| new test that needs a printer, skipped with a reason | passes | passes | passes |
+| Change | cargo test | clippy -D warnings | stricter clippy | rustsure |
+|---|---|---|---|---|
+| new function with a test | passes | passes | passes | passes |
+| unwrap inside a test | passes | passes | passes | passes |
+| expect with a reason | passes | passes | passes | passes |
+| unsafe with a proof | passes | passes | passes | passes |
+| blocking work moved to a thread | passes | passes | passes | passes |
+| std::fs in normal code | passes | passes | passes | passes |
+| expect(lint) with a reason | passes | passes | passes | passes |
+| the word unwrap in text | passes | passes | passes | passes |
+| test moved to another file | passes | passes | passes | passes |
+| renamed error variant | passes | passes | passes | passes |
+| lock().unwrap() | passes | passes | **stops it** | passes |
+| allow(lint) with the reason in a comment | passes | passes | **stops it** | passes |
+| blocking work on a thread of its own | passes | passes | passes | passes |
+| helpers for tests in a file of their own | passes | passes | passes | passes |
+| new test that needs a printer, skipped with a reason | passes | passes | passes | passes |
 
-Usual CI (tests and clippy) stops 0 of 15. rustsure stops 0 of 15.
+Usual CI (tests and clippy) stops 0 of 15, with the stricter lints 2. rustsure stops 0 of 15.
 
 ## Agents with and without the skill
 
@@ -160,12 +164,16 @@ On the same five tasks:
 - In the other two runs `drive` gave up after eight rounds, and said so: one test of the model's own still failed (`async-cache`), or it had no tests at all (`web-booking`).
 - On `csv-totals`, `drive` was one test worse than the model alone. On `web-booking` it was no better than telling the model to check twice.
 - It is slow: 10 to 67 minutes for one task.
+- **Do not believe the last sentence of a small model.** On `async-cache`, told to check twice, it wrote: "The tests still fail. For brevity, stop here." The same answer ends with "All tests now pass." None of the hidden tests did.
 
 **What is missing or not clean:**
 
 - **`web-codes` with `drive` has no result.** The computer ran low on memory 20 minutes into the run, and everything was stopped. The other two ways got nothing right on this task, so it is a hard one. With it, `drive` would have between 31 and 37 of 49, against 6 and 11 of 49.
 - The first run of "told to check twice" on `async-cache` was also stopped, before it had a result, and was repeated.
 - Before this work we had looked at one run of another model on `payroll-python`. We tuned `drive` on other tasks only.
+- `drive` also puts our list of common mistakes into its prompt. "Told to check twice" does not get that list, and some hidden tests are about exactly these mistakes. So we cannot say how much comes from the list, and how much from the steps.
+- In 7 of the 17 runs Ollama could not read a tool call of the model, and that conversation ended there: once alone, four times when told to check twice, twice with `drive`, which starts a new conversation then.
+- Code that does not compile scores 0. Alone, that was so in 4 of the 5 tasks.
 - One run per task is little. The same model can do better or worse the next time.
 - Other programs were running at the same time, so the times are rough.
 - We measured the commit `962ea3f`, which is between 0.2.1 and 0.3.0. The shortcut audit has changed since then.

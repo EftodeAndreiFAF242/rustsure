@@ -32,13 +32,19 @@ ollama pull gpt-oss:20b
 
 **2. Give the model enough context. This is the step that people miss.**
 
-With less than 24 GB of video memory, Ollama starts every model with a context of [4,096 tokens](https://docs.ollama.com/context-length). The instructions of a coding agent alone are longer: OpenCode sends about 7,000 tokens before your first word. The rest is cut off without an error, and the model looks stupid. Start the server like this:
+With less than 24 GB of video memory, Ollama starts every model with a context of [4,096 tokens](https://docs.ollama.com/context-length). The instructions of a coding agent alone are longer: OpenCode sends about 7,000 tokens before your first word. The rest is cut off without an error, and the model looks stupid. If Ollama is already running, quit it first (the icon in the task bar or menu bar). Then start the server like this:
 
 ```sh
 OLLAMA_CONTEXT_LENGTH=65536 OLLAMA_FLASH_ATTENTION=1 OLLAMA_KV_CACHE_TYPE=q8_0 ollama serve
 ```
 
-In PowerShell: `$env:OLLAMA_CONTEXT_LENGTH=65536; ollama serve`. With the desktop app, move the context slider in its settings. `ollama ps` shows the real value in the column `CONTEXT`. The other two settings make the context take about half the memory.
+In PowerShell:
+
+```powershell
+$env:OLLAMA_CONTEXT_LENGTH=65536; $env:OLLAMA_FLASH_ATTENTION=1; $env:OLLAMA_KV_CACHE_TYPE="q8_0"; ollama serve
+```
+
+Where Ollama runs as a Linux service, put the three into `systemctl edit ollama.service` as [`Environment=` lines](https://docs.ollama.com/faq) and restart it. With the desktop app, move the context slider in its settings. `ollama ps` shows the real value in the column `CONTEXT`. The other two settings make the context take about half the memory.
 
 **3. Tell OpenCode about the model, and what it may do.** Save this as `opencode.json` in your project, or in `~/.config/opencode/` for all projects:
 
@@ -64,6 +70,23 @@ In PowerShell: `$env:OLLAMA_CONTEXT_LENGTH=65536; ollama serve`. With the deskto
 A small model makes mistakes with commands too, so it may only run the ones on the list. The last rule that matches decides.
 
 **4. Commit, then start it** in your project, with `rustsure drive` as above. With a commit you can see and undo everything that the agent did.
+
+**No project at hand?** Take one of our test tasks, a port from Python. It took us 10 minutes with `gpt-oss:20b`, and 8 of 10 hidden tests passed:
+
+```sh
+git clone https://github.com/EftodeAndreiFAF242/rustsure
+cp -r rustsure/bench/tasks/final/payroll-python/start payroll && cd payroll
+git init && git add -A && git commit -m "Start"
+rustsure drive "$(cat ../rustsure/bench/tasks/final/payroll-python/prompt.md)" -- opencode run --model ollama/gpt-oss:20b
+
+mkdir -p tests && cp ../rustsure/bench/tasks/final/payroll-python/hidden/hidden.rs tests/
+cargo test --test hidden
+```
+
+**llama.cpp or LM Studio instead of Ollama?** Both offer the same kind of address, so only `baseURL` and the name of the model change in `opencode.json`. We have not measured these two:
+
+- llama.cpp: `llama-server -hf ggml-org/gpt-oss-20b-GGUF -c 65536 --jinja`, then `http://127.0.0.1:8080/v1`
+- LM Studio: set the context length when you load the model, start its server, then `http://127.0.0.1:1234/v1`
 
 ## Which model
 
