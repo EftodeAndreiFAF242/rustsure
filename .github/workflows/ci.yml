@@ -43,6 +43,21 @@ jobs:
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       - run: cargo package --locked --manifest-path skills/rustsure/tool/Cargo.toml
 
+  page: # the audit in a browser
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt --target wasm32-unknown-unknown && rustup default stable
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+      - run: cargo build --release --locked --target wasm32-unknown-unknown
+      - run: cp target/wasm32-unknown-unknown/release/rustsure_web.wasm page/rustsure.wasm
+      - run: node check.mjs
+
   guides:
     runs-on: ubuntu-latest
     steps:
