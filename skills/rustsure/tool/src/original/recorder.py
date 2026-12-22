@@ -8,6 +8,7 @@ import atexit
 import collections
 import copy
 import dataclasses
+import inspect
 import itertools
 import json
 import math
@@ -36,8 +37,24 @@ def once(name, function, *args):
 
 
 def show(name, function, *args):
-    once(name, function, *args)
-    CALLS.setdefault(name, (function, []))[1].append(args)
+    for call in single(name, function, args):
+        once(name, function, *call)
+        CALLS.setdefault(name, (function, []))[1].append(call)
+
+
+def single(name, function, args):
+    """Small models put several calls into one: show("half", half, 1, 2, 3)."""
+    try:
+        params = inspect.signature(function).parameters.values()
+    except (TypeError, ValueError):
+        return [args]
+    places = [p for p in params if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)]
+    most = len(places)
+    if len(args) <= most or any(p.kind == p.VAR_POSITIONAL for p in params):
+        return [args]
+    if most and len(args) % most == 0 and all(p.default is p.empty for p in places):
+        return [args[i : i + most] for i in range(0, len(args), most)]
+    raise TypeError(f"{name} takes {most} argument(s), but here it gets {len(args)}. Write one show(...) for each call.")
 
 
 def plain(value):

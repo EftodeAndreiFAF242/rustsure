@@ -31,9 +31,23 @@ export function once(name: string, call: Call, ...args: any[]) {
 }
 
 export function show(name: string, call: Call, ...args: any[]) {
-  once(name, call, ...args);
   if (!calls.has(name)) calls.set(name, [call, []]);
-  calls.get(name)![1].push(args);
+  for (const one of single(name, call, args)) {
+    once(name, call, ...one);
+    calls.get(name)![1].push(one);
+  }
+}
+
+/** Small models put several calls into one: show("half", half, 1, 2, 3). JavaScript ignores the rest without a word. */
+function single(name: string, call: Call, args: any[]): any[][] {
+  const most = call.length;
+  const params = String(call).replace(/^(async )?\w+ *=>/, "").split(")")[0];
+  // With a default value or a rest parameter, `length` is not the whole truth.
+  if (args.length <= most || /=|\.\.\./.test(params) || /\barguments\b/.test(String(call))) return [args];
+  if (most === 0 || args.length % most !== 0) {
+    throw new TypeError(`${name} takes ${most} argument(s), but here it gets ${args.length}. Write one show(...) for each call.`);
+  }
+  return Array.from({ length: args.length / most }, (_, i) => args.slice(i * most, (i + 1) * most));
 }
 
 /** The value as JSON. What JSON cannot say becomes {"$": text}. */

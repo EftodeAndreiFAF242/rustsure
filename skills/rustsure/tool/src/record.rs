@@ -137,10 +137,6 @@ pub fn step_by_step(root: &Path, allowed: Option<bool>) -> Result<ExitCode, Stri
             "No tests yet: the port has none of these functions. Write their signatures in the library \
              (`todo!()` is enough as a body), then run this again."
         ),
-        Some(tests) if !tests.missing.is_empty() => println!(
-            "No tests for {}: the function is missing, or its types do not fit.",
-            tests.missing.join(", ")
-        ),
         Some(_) => println!("`cargo test --test original_behaviour` compares the port with them."),
     }
     Ok(ExitCode::SUCCESS)
@@ -181,6 +177,12 @@ impl Original {
                 "{} answers of the original program are now tests in {file}",
                 tests.calls
             );
+            if !tests.missing.is_empty() {
+                println!(
+                    "NOT compared with the original: {}. The function is missing, or its types do not fit the calls.",
+                    tests.missing.join(", ")
+                );
+            }
         }
         Ok(())
     }
