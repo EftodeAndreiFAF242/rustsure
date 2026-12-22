@@ -2,9 +2,10 @@
 
 use crate::api;
 use crate::git;
+use crate::json::Json;
 use crate::lex;
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 /// Dependency name (or start of a name) and the guide that covers it.
@@ -46,9 +47,75 @@ const GUIDES: &[(&[&str], &str)] = &[
     ),
 ];
 
+/// What the dependencies and the files say about a project.
+#[derive(Default)]
+struct Found {
+    guides: BTreeSet<&'static str>,
+    /// Other languages next to the Rust code, and the guide for porting them.
+    ports: BTreeSet<(&'static str, &'static str)>,
+    tests: usize,
+    unsafes: usize,
+}
+
+impl Found {
+    fn in_project(root: &Path, meta: &Json) -> Found {
+        let mut found = Found::default();
+        for p in meta.get("packages").list() {
+            for d in p.get("dependencies").list() {
+                let name = d.get("name").str();
+                let is = |n: &&str| name == *n || (n.ends_with('-') && name.starts_with(n));
+                for (names, guide) in GUIDES {
+                    if names.iter().any(is) {
+                        found.guides.insert(guide);
+                    }
+                }
+            }
+        }
+        git::walk(root, &mut |path| found.file(path));
+        found
+    }
+
+    fn file(&mut self, path: &Path) {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        match path.extension().and_then(|e| e.to_str()) {
+            Some("rs") => {
+                let source = std::fs::read_to_string(path).unwrap_or_default();
+                for line in lex::scan(&source) {
+                    let test = line.code.contains("test]") || line.code.contains("::test(");
+                    self.tests += usize::from(test);
+                    self.unsafes += usize::from(line.code.contains("unsafe {"));
+                    if line.code.contains("#![no_std]") {
+                        self.guides.insert("low-level.md");
+                    }
+                }
+            }
+            Some("py") => {
+                self.ports.insert(("Python", "port-from-python.md"));
+            }
+            Some("ts" | "tsx") if !name.ends_with(".d.ts") => {
+                self.ports.insert(("TypeScript", "port-from-typescript.md"));
+            }
+            _ => {}
+        }
+    }
+
+    /// The most common mistakes of every guide, each under the title it is given.
+    fn mistakes(&self, title: impl Fn(&str) -> String) -> String {
+        let ports = self.ports.iter().map(|(language, guide)| {
+            let title = title(guide);
+            format!(
+                "\n{title}   (if you port the {language} code)\n{}",
+                most_often_wrong(guide)
+            )
+        });
+        let guides = self.guides.iter();
+        let guides = guides.map(|guide| format!("\n{}\n{}", title(guide), most_often_wrong(guide)));
+        ports.chain(guides).collect()
+    }
+}
+
 pub fn run(root: &Path) -> Result<(), String> {
     let meta = api::metadata(root, &["--no-deps"])?;
-    let mut guides = BTreeSet::new();
     println!("workspace {}", root.display());
     for p in meta.get("packages").list() {
         let msrv = p.get("rust_version").str();
@@ -63,88 +130,39 @@ pub fn run(root: &Path) -> Result<(), String> {
                 format!("  rust-version {msrv}")
             }
         );
-        let mut deps = Vec::new();
-        for d in p.get("dependencies").list() {
-            let name = d.get("name").str();
-            deps.push(format!(
-                "{name} {}",
-                d.get("req").str().trim_start_matches('^')
-            ));
-            for (names, guide) in GUIDES {
-                if names
-                    .iter()
-                    .any(|n| name == *n || (n.ends_with('-') && name.starts_with(n)))
-                {
-                    guides.insert(*guide);
-                }
-            }
-        }
+        let deps = p.get("dependencies").list().iter().map(|d| {
+            let version = d.get("req").str().trim_start_matches('^');
+            format!("{} {version}", d.get("name").str())
+        });
+        let deps: Vec<String> = deps.collect();
         if !deps.is_empty() {
             println!("    deps: {}", deps.join(", "));
         }
     }
 
-    let (mut tests, mut unsafes) = (0, 0);
-    let mut others = BTreeSet::new();
-    git::walk(root, &mut |path| {
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
-        match path.extension().and_then(|e| e.to_str()) {
-            Some("rs") => {
-                let source = std::fs::read_to_string(path).unwrap_or_default();
-                for line in lex::scan(&source) {
-                    tests +=
-                        usize::from(line.code.contains("test]") || line.code.contains("::test("));
-                    unsafes += usize::from(line.code.contains("unsafe {"));
-                    if line.code.contains("#![no_std]") {
-                        guides.insert("low-level.md");
-                    }
-                }
-            }
-            Some("py") => {
-                others.insert(("Python", "port-from-python.md"));
-            }
-            Some("ts" | "tsx") if !name.ends_with(".d.ts") => {
-                others.insert(("TypeScript", "port-from-typescript.md"));
-            }
-            _ => {}
-        }
-    });
-    println!("  about {tests} tests, {unsafes} unsafe blocks");
-    let tools: Vec<&str> = [
-        ("nextest", "nextest"),
-        ("miri", "miri"),
-        ("deny", "deny"),
-        ("audit", "audit"),
-    ]
-    .iter()
-    .filter(|(sub, _)| {
+    let found = Found::in_project(root, &meta);
+    println!(
+        "  about {} tests, {} unsafe blocks",
+        found.tests, found.unsafes
+    );
+    let mut tools = vec!["nextest", "miri", "deny", "audit"];
+    tools.retain(|tool| {
         Command::new("cargo")
-            .args([sub, "--version"])
+            .args([tool, "--version"])
             .current_dir(root)
             .output()
             .is_ok_and(|o| o.status.success())
-    })
-    .map(|(_, name)| *name)
-    .collect();
-    println!(
-        "  extra cargo tools: {}",
-        if tools.is_empty() {
-            "none".into()
-        } else {
-            tools.join(", ")
-        }
-    );
-    if guides.is_empty() && others.is_empty() {
-        return Ok(());
+    });
+    if tools.is_empty() {
+        tools.push("none");
     }
-    println!("\nread these guides before you write code. What goes wrong most often:");
-    for (language, guide) in others {
-        println!("\n{}   (if you port the {language} code)", place(guide));
-        print!("{}", most_often_wrong(guide));
-    }
-    for guide in guides {
-        println!("\n{}", place(guide));
-        print!("{}", most_often_wrong(guide));
+    println!("  extra cargo tools: {}", tools.join(", "));
+
+    let mistakes = found.mistakes(place);
+    if !mistakes.is_empty() {
+        print!(
+            "\nread these guides before you write code. What goes wrong most often:\n{mistakes}"
+        );
     }
     Ok(())
 }
@@ -152,7 +170,15 @@ pub fn run(root: &Path) -> Result<(), String> {
 /// The short list at the top of a guide. Fast agents skip the guide itself, so
 /// the most important part comes to them.
 fn most_often_wrong(guide: &str) -> String {
-    let text = std::fs::read_to_string(guide_path(guide)).unwrap_or_default();
+    let text = match guide {
+        "web-backend.md" => include_str!("../../references/web-backend.md"),
+        "async.md" => include_str!("../../references/async.md"),
+        "cli.md" => include_str!("../../references/cli.md"),
+        "low-level.md" => include_str!("../../references/low-level.md"),
+        "port-from-python.md" => include_str!("../../references/port-from-python.md"),
+        "port-from-typescript.md" => include_str!("../../references/port-from-typescript.md"),
+        _ => "",
+    };
     text.lines()
         .skip_while(|line| *line != "## Most often wrong")
         .skip(1)
@@ -162,15 +188,11 @@ fn most_often_wrong(guide: &str) -> String {
         .collect()
 }
 
-fn guide_path(guide: &str) -> PathBuf {
-    let references = Path::new(env!("CARGO_MANIFEST_DIR")).with_file_name("references");
-    references.join(guide)
-}
-
 /// Full path of a guide. The tool is built from inside the skill folder, so the
 /// guides are next to it, unless it was installed on its own.
 fn place(guide: &str) -> String {
-    let path = guide_path(guide);
+    let references = Path::new(env!("CARGO_MANIFEST_DIR")).with_file_name("references");
+    let path = references.join(guide);
     if path.exists() {
         path.display().to_string()
     } else {
