@@ -13,8 +13,8 @@ A port is right when it does what the original does, including the odd parts. Do
 
 ## Order of work
 
-1. **Run the original first.** Collect inputs that hit every branch, plus the edges: empty, negative, huge, non-ASCII, duplicates, bad input. Save input and output as files.
-2. Write a Rust test that replays these files. It fails now; that is the goal to reach.
+1. **Write the signatures** in the library, with `todo!()` as the body.
+2. **Ask the original.** `rustsure original` writes a short script. Add calls that hit every branch, and run it again. It adds unusual input by itself (negative, empty, halves, accents, `1_000`) and turns the answers into `tests/original_behaviour.rs`. These tests fail now; that is the goal to reach. For what does not fit into them, such as files or output, save input and output yourself and replay them.
 3. Port leaf functions first, then what calls them. Compare after each.
 4. Run both versions on random input and compare (see `testing.md`). This finds what you did not think of.
 5. Write down every difference you leave in, and why.
