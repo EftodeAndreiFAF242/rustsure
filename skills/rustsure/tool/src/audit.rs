@@ -258,10 +258,16 @@ fn rust_file(
                 "ignored-test",
                 "a skipped test proves nothing; fix it, or say why: `#[ignore = \"...\"]`".into(),
             ),
-            Some(Ignored::WithReason) => add(
+            Some(Ignored::WithReason) if is_new_test(change, lines, i) => add(
                 Level::Note,
                 "ignored-test",
                 "a skipped test proves nothing; is the reason good enough?".into(),
+            ),
+            // The usual way to get rid of a test that fails.
+            Some(Ignored::WithReason) => add(
+                Level::Block,
+                "ignored-test",
+                "this test ran before and is now switched off; fix it, or the code it tests".into(),
             ),
             None => {}
         }
@@ -372,6 +378,14 @@ fn ignored(code: &str) -> Option<Ignored> {
     } else {
         Ignored::Silently
     })
+}
+
+/// Did the function below this attribute come with the same change?
+fn is_new_test(change: &Change, lines: &[Line], i: usize) -> bool {
+    let mut below = (i..lines.len()).take(12);
+    below
+        .find(|at| lines[*at].code.contains("fn "))
+        .is_some_and(|at| change.touches(at + 1))
 }
 
 /// `.lock().unwrap()`, also when rustfmt has put `.unwrap()` on a line of its own.
@@ -677,6 +691,21 @@ mod tests {
                 ("ignored-test", 4, Level::Note)
             ]
         );
+    }
+
+    #[test]
+    fn a_reason_does_not_switch_off_an_old_test() {
+        let source = "#[test]\n#[ignore = \"flaky\"]\nfn old() {}\n#[test]\n#[ignore = \"needs a printer\"]\nfn new() {}\n";
+        let change = Change {
+            path: "tests/a.rs".into(),
+            added: vec![2, 4, 5, 6],
+            ..Change::default()
+        };
+        let (mut old, mut out) = (OldLines::default(), Vec::new());
+        let lines = lex::scan(source);
+        rust_file("tests/a.rs", &change, &lines, source, &mut old, &mut out);
+        let found: Vec<_> = out.iter().map(|f| (f.line, f.level)).collect();
+        assert_eq!(found, [(2, Level::Block), (5, Level::Note)]);
     }
 
     #[test]
