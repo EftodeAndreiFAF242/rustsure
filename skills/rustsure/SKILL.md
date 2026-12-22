@@ -55,7 +55,7 @@ The starters compile, pass their tests and use current crate versions. For a new
 
 ## How to work
 
-1. **Open the guide for the task** (table above) before you write code. It lists the places where a careful agent still goes wrong, and the tests you write yourself will not reveal them: they repeat your own assumption. In our test runs, agents that skipped the guide failed in exactly such places.
+1. **Open the guide for the task** (table above) before you write code. It lists the places where a careful agent still goes wrong, and the tests you write yourself will not reveal them: they repeat your own assumption.
 2. **Look at the project.** Run `rustsure scan`. Match the style and the crates that are already there.
 3. **Pin down the behaviour.** List the inputs that could go wrong: empty, huge, negative, non-ASCII, duplicate, concurrent, missing. When porting, run the original and record what it really does.
 4. **Decide the data before the code.** For each main value: who owns it, who only looks at it, what can fail. Write the types and signatures, then the bodies.
