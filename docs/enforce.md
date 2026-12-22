@@ -6,6 +6,8 @@ A skill is advice. These make it a rule.
 
 Use the GitHub Action from the [README](../README.md#in-ci) and mark the job as required in the branch protection settings. This works for people and for every agent.
 
+The findings appear on the changed lines. GitHub shows at most ten errors and ten notes of one step there; the full report is in the log and in the summary of the run. To switch this off, add `with: { annotations: false }`.
+
 On other CI systems:
 
 ```sh
