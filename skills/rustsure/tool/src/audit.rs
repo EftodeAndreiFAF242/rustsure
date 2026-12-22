@@ -102,6 +102,14 @@ const BLOCKING_IF_IMPORTED: &[(&str, &str)] = &[
 const TEST_MARKERS: &[&str] = &["#[test]", "::test]", "::test(", "#[rstest", "#[test_case"];
 
 pub fn run(root: &Path, diff: &Diff) -> Vec<Finding> {
+    run_on(diff, |path| {
+        std::fs::read_to_string(root.join(path)).unwrap_or_default()
+    })
+}
+
+/// The same without a disk: `read` gives the current text of a file. The page in `web/`
+/// uses it.
+pub fn run_on(diff: &Diff, read: impl Fn(&Path) -> String) -> Vec<Finding> {
     let mut findings = Vec::new();
     let mut tests = Balance::default();
     let mut asserts = Balance::default();
@@ -109,7 +117,7 @@ pub fn run(root: &Path, diff: &Diff) -> Vec<Finding> {
 
     for change in &diff.changes {
         let path = change.path.to_string_lossy().replace('\\', "/");
-        let source = std::fs::read_to_string(root.join(&change.path)).unwrap_or_default();
+        let source = read(&change.path);
         if change.has_extension("rs") {
             let lines = lex::scan(&source);
             count_tests(change, &lines, &mut tests, &mut asserts);
