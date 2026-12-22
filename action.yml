@@ -15,6 +15,9 @@ inputs:
   args:
     description: "More options, for example `--allow-no-tests` or `-- --all-features`"
     default: ""
+  annotations:
+    description: Show the findings on the changed lines of the pull request. Needs no token.
+    default: "true"
 
 runs:
   using: composite
@@ -25,6 +28,7 @@ runs:
       env:
         COMMAND: ${{ inputs.command }}
         ARGS: ${{ inputs.args }}
+        ANNOTATIONS: ${{ inputs.annotations }}
         BASE: ${{ inputs.base || github.event.pull_request.base.sha || github.event.before }}
         TOOL: ${{ github.action_path }}/skills/rustsure/tool/Cargo.toml
         CARGO_TARGET_DIR: ${{ runner.temp }}/rustsure
@@ -34,8 +38,9 @@ runs:
         unset CARGO_TARGET_DIR
         # A new branch has no "before", only zeros.
         if [ -n "${BASE//0/}" ]; then set -- --base "$BASE"; else set --; fi
+        if [ "$ANNOTATIONS" = true ]; then set -- "$@" --github; fi
         read -r -a extra <<< "$ARGS"
         status=0
         "$tool" "$COMMAND" "$@" "${extra[@]}" | tee "$RUNNER_TEMP/rustsure.txt" || status=${PIPESTATUS[0]}
-        { echo '### rustsure'; echo '```text'; cat "$RUNNER_TEMP/rustsure.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+        { echo '### rustsure'; echo '```text'; sed '/^::/d' "$RUNNER_TEMP/rustsure.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
         exit "$status"
