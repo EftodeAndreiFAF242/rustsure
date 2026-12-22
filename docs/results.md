@@ -132,13 +132,29 @@ The five final tasks once more with the new version. We had seen these tasks whe
 
 ## Real commits
 
-`rustsure audit` on each of the last 60 commits that touch Rust code:
+`rustsure audit` on each of the last 60 commits that touch Rust code, in 24 well-known projects:
+
+| Projects | Version 0.2.1 stopped | Now |
+|---|---:|---:|
+| The four that we measured first | 12 of 240 (5%) | 8 of 240 (3%) |
+| Ten more, used to find the false alarms | 84 of 600 (14%) | 56 of 600 (9%) |
+| Another ten, chosen after the rules were final | 58 of 557 (10%) | 49 of 557 (9%) |
+
+The first four are ripgrep, axum, clap and uv. In the next ten (bat, helix, hyper, nushell, reqwest, rustls, serde, sqlx, starship and tokio) we read every stop and corrected what was wrong, so the smaller number there proves little. The last ten were not looked at before the rules were final:
 
 | Project | Stopped |
 |---|---:|
-| ripgrep | 3 of 60 |
-| axum | 6 of 60 |
-| clap | 2 of 60 |
-| uv | 2 of 60 |
+| actix-web | 5 of 60 |
+| diesel | 4 of 60 |
+| fd | 5 of 60 |
+| just | 10 of 60 |
+| nextest | 1 of 60 |
+| ratatui | 4 of 60 |
+| rayon | 0 of 17 |
+| regex | 9 of 60 |
+| tracing | 7 of 60 |
+| zoxide | 4 of 60 |
 
-Most of them are new `unwrap()` calls, `#[allow]` without a reason, and removed tests. The authors may have had good reasons. rustsure asks for them in the code.
+We read these 49 as well. In our judgement 42 ask a fair question: a new `unwrap()`, `unsafe` or `#[allow]` without a reason, or tests that were removed. The authors may have had good reasons; rustsure wants them in the code. **Seven are mistakes of rustsure**: helpers for fuzzing and for doc tests that it takes for product code, explanations that it does not recognise, and code that a macro writes. That is about 1 in 80 commits. They are left as they are in this version, so that the number stays a fair one.
+
+Repeat it with `python bench/commits.py unseen -v`. The commits are fixed, so the answer is always the same.
