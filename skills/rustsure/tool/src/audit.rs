@@ -286,11 +286,7 @@ fn rust_file(
                 "fix what the lint points at, or use `#[expect(lint, reason = \"...\")]`".into(),
             );
         }
-        let blocks = |code: &str| usize::from(opens_unsafe(code));
-        if opens_unsafe(code)
-            && !has_safety_comment(lines, i)
-            && !was_there(change, lines, number, blocks)
-        {
+        if opens_unsafe(code) && !has_safety_comment(lines, i) {
             add(
                 in_product,
                 "unsafe",
@@ -301,7 +297,7 @@ fn rust_file(
         for rule in RULES.iter().filter(|_| !in_test) {
             let hit = rule.needles.iter().any(|n| contains_call(code, n));
             let fine = match rule.name {
-                "unwrap" => fine_to_unwrap(lines, i) || was_there(change, lines, number, unwraps),
+                "unwrap" => fine_to_unwrap(lines, i),
                 "escape-hatch" => code.contains("transmute") && has_safety_comment(lines, i),
                 _ => false,
             };
@@ -324,7 +320,20 @@ fn rust_file(
         }
         if !found.is_empty() {
             let moved = old.take(text.get(i).unwrap_or(&""));
-            found.retain(|(_, rule, _)| !moved || (*rule == "unsafe" && old.safety));
+            found.retain(|(_, rule, _)| {
+                let count = match *rule {
+                    "unwrap" => unwraps,
+                    "unsafe" => unsafe_blocks,
+                    _ => return !moved,
+                };
+                let edited = was_there(change, lines, number, count);
+                if edited && !moved {
+                    // This old line is used up. It cannot excuse a copy somewhere else.
+                    let mut before = change.old_lines(number).iter();
+                    before.any(|line| count(line) > 0 && old.take(line));
+                }
+                !edited && (!moved || (*rule == "unsafe" && old.safety))
+            });
         }
         out.extend(found.into_iter().map(|(level, rule, why)| Finding {
             level,
@@ -407,18 +416,17 @@ fn unwraps(code: &str) -> usize {
     code.matches(".unwrap").count() - code.matches(".unwrap_or").count()
 }
 
+fn unsafe_blocks(code: &str) -> usize {
+    usize::from(opens_unsafe(code))
+}
+
 /// Was the line only edited? Then its place has at least as many of these in the old
 /// lines as in the new ones, and nothing got worse.
-fn was_there(
-    change: &Change,
-    lines: &[Line],
-    number: usize,
-    count: impl Fn(&str) -> usize,
-) -> bool {
-    let Some(hunk) = change.hunks.iter().find(|h| h.new.contains(&number)) else {
+fn was_there(change: &Change, lines: &[Line], number: usize, count: fn(&str) -> usize) -> bool {
+    let Some(hunk) = change.hunk(number) else {
         return false;
     };
-    let old = lex::scan(&change.removed[hunk.old.clone()].join("\n"));
+    let old = lex::scan(&change.old_lines(number).join("\n"));
     // An `unsafe` block that loses its explanation did get worse.
     if old
         .iter()
@@ -882,6 +890,49 @@ mod tests {
         let src = "fn a() {\n    // SAFETY: same layout\n    unsafe { transmute(b) }\n}\n";
         assert!(audit("src/a.rs", src).is_empty());
         assert_eq!(audit("src/a.rs", &src.replace("SAFETY", "note")).len(), 2);
+    }
+
+    #[test]
+    fn an_old_line_excuses_only_one_new_line() {
+        // `a.unwrap()` stays inside of a new block, or is edited. The copy is new.
+        for first in ["{\n    a.unwrap();\n}", "b.unwrap();\n\n"] {
+            let new = format!("{first}\nfn copy() {{\n    a.unwrap();\n}}\n");
+            let change = Change {
+                path: "src/a.rs".into(),
+                added: (1..=6).collect(),
+                removed: vec!["a.unwrap();".into()],
+                hunks: vec![
+                    Hunk {
+                        new: 1..4,
+                        old: 0..1,
+                    },
+                    Hunk {
+                        new: 4..7,
+                        old: 1..1,
+                    },
+                ],
+                is_new: false,
+            };
+            let diff = Diff {
+                base: "HEAD".into(),
+                changes: vec![change],
+            };
+            let (lines, mut out) = (lex::scan(&new), Vec::new());
+            let mut old = OldLines::of(&diff);
+            rust_file(
+                "src/a.rs",
+                &diff.changes[0],
+                &lines,
+                &new,
+                &mut old,
+                &mut out,
+            );
+            assert_eq!(
+                out.iter().map(|f| f.line).collect::<Vec<_>>(),
+                [5],
+                "{first}"
+            );
+        }
     }
 
     #[test]

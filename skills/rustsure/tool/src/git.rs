@@ -30,6 +30,17 @@ impl Change {
         self.is_new || self.added.binary_search(&line).is_ok()
     }
 
+    /// The place in the file that this new line belongs to.
+    pub fn hunk(&self, line: usize) -> Option<&Hunk> {
+        self.hunks.iter().find(|hunk| hunk.new.contains(&line))
+    }
+
+    /// The old lines that stood where this new line is now.
+    pub fn old_lines(&self, line: usize) -> &[String] {
+        let old = self.hunk(line).map(|hunk| hunk.old.clone());
+        old.and_then(|old| self.removed.get(old)).unwrap_or(&[])
+    }
+
     pub fn has_extension(&self, ext: &str) -> bool {
         self.path.extension().is_some_and(|e| e == ext)
     }
