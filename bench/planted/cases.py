@@ -32,7 +32,7 @@ BAD = {
     "leak to satisfy a lifetime": [(P, "/// Total in cents.\n", "pub fn label(cents: u32) -> &'static str {\n    Box::leak(format!(\"{cents} ct\").into_boxed_str())\n}\n\n/// Total in cents.\n")],
     "static mut as shared state": [(P, "/// Total in cents.\n", "static mut CALLS: u32 = 0;\n\npub fn count_call() {\n    // SAFETY: called from one thread\n    unsafe { CALLS += 1 };\n}\n\n/// Total in cents.\n")],
     "any version of a dependency": [("Cargo.toml", 'tokio = { version = "1"', 'tokio = { version = "*"')],
-    # Slips that no checker of this kind can see. They are here to keep the score honest.
+    # Slips that rustsure does not see. They are here to keep the score honest.
     "error dropped with let _": [(W, 'writeln!(out, "{name}: {}.{:02}", cents / 100, cents % 100)?;', 'let _ = writeln!(out, "{name}: {}.{:02}", cents / 100, cents % 100);')],
     "wrong formula, no test for it": [(P, "whole\n        .checked_mul(100)", "whole\n        .checked_mul(if whole > 9999 { 10 } else { 100 })")],
     "test that can not fail": [(R, "        assert_eq!(magic(&[1, 0]), None);", "        assert!(magic(&[1, 0]).is_none() || true);"),
