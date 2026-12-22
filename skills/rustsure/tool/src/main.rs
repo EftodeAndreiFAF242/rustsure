@@ -7,6 +7,7 @@ mod check;
 mod drive;
 mod effects;
 mod git;
+mod github;
 mod golden;
 mod init;
 mod json;
@@ -39,6 +40,7 @@ options
   --timeout <seconds>   stop when the tests print nothing for this long (default 65)
   --allow-no-tests      accept a project where no test runs
   --allow-fewer-tests   accept that tests were removed on purpose
+  --github              also mark the lines of the pull request, in GitHub Actions
   --dir <path>          run in another folder
   --rounds <n>          drive: start the agent at most this often (default 8)
   --minutes <n>         drive: stop a round after this time (default 30)
@@ -92,6 +94,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
             fix: false,
             allow_no_tests: false,
             allow_fewer_tests: false,
+            github: false,
             // Just after cargo has named the tests that run for over 60 s.
             timeout: Duration::from_secs(65),
             cargo_args: Vec::new(),
@@ -117,6 +120,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
             "--fix" => out.options.fix = true,
             "--allow-no-tests" => out.options.allow_no_tests = true,
             "--allow-fewer-tests" => out.options.allow_fewer_tests = true,
+            "--github" => out.options.github = true,
             "--" => {
                 out.options.cargo_args = rest.cloned().collect();
                 break;
@@ -144,22 +148,7 @@ fn dispatch(args: &[String]) -> Result<ExitCode, String> {
         [] | ["help", ..] => println!("{HELP}"),
         ["version"] => println!("rustsure {}", env!("CARGO_PKG_VERSION")),
         ["check"] => return check::run(&workspace(&args.dir)?, &args.options),
-        ["audit"] => {
-            let root = workspace(&args.dir)?;
-            let diff = git::diff(&root, args.options.base.as_deref())?;
-            println!(
-                "{} changed file(s) compared with {}",
-                diff.changes.len(),
-                diff.base
-            );
-            let mut findings = audit::run(&root, &diff);
-            if args.options.allow_fewer_tests {
-                findings.retain(|f| f.rule != "weaker-tests");
-            }
-            if !check::print_audit(&findings) {
-                return Ok(ExitCode::from(1));
-            }
-        }
+        ["audit"] => return check::only_audit(&workspace(&args.dir)?, &args.options),
         ["api", krate] => api::run(&workspace(&args.dir)?, krate, None)?,
         ["api", krate, name] => api::run(&workspace(&args.dir)?, krate, Some(name))?,
         ["drive", ref task @ ..] => {

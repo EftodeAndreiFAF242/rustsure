@@ -135,6 +135,8 @@ jobs:
       - uses: EftodeAndreiFAF242/rustsure@v0.2.1
 ```
 
+The findings appear on the changed lines of the pull request, next to the code. That needs no token and no extra rights, so it also works for pull requests from forks.
+
 Only the shortcut audit, in seconds and without building your project: add `with: { command: audit }`. To make Claude Code run the check before it may stop, see [docs/enforce.md](docs/enforce.md).
 
 ## Does the skill make agents write better Rust?

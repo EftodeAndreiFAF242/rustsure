@@ -49,6 +49,11 @@ pub fn head(root: &Path) -> Option<String> {
     git(root, &["rev-parse", "--verify", "HEAD"]).map(|id| id.trim().to_string())
 }
 
+/// Where the project is inside its repository: `backend/`, or nothing at the top.
+pub fn folder(root: &Path) -> String {
+    git(root, &["rev-parse", "--show-prefix"]).map_or_else(String::new, |f| f.trim_end().into())
+}
+
 /// A file as it is in a commit. None if it is not there.
 pub fn content(root: &Path, commit: &str, path: &Path) -> Option<Vec<u8>> {
     let name = path.to_string_lossy().replace('\\', "/");
