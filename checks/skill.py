@@ -1,4 +1,7 @@
-"""Checks the skill folder against the Agent Skills specification and for dead links."""
+"""Checks the skill folder against the Agent Skills specification and for dead links.
+
+With --write it first copies the lists "Most often wrong" from the guides into the tool.
+"""
 
 import json
 import re
@@ -28,6 +31,17 @@ for guide in guides:
 
 checked = set(re.findall(r'"([\w-]+\.md)"', (ROOT / "checks/src/lib.rs").read_text(encoding="utf-8")))
 assert checked == guides, f"examples not tested: {guides ^ checked}"
+
+# The tool prints these lists, and it is also published without the guides.
+lists = []
+for guide in sorted(guides):
+    parts = (SKILL / "references" / guide).read_text(encoding="utf-8").split("\n## Most often wrong\n")
+    if len(parts) == 2:
+        lists.append(f"# {guide}\n\n{parts[1].split(chr(10) + '## ')[0].strip()}\n")
+mistakes = SKILL / "tool/src/mistakes.md"
+if "--write" in sys.argv:
+    mistakes.write_text("\n".join(lists), encoding="utf-8", newline="\n")
+assert mistakes.read_text(encoding="utf-8") == "\n".join(lists), "run `python checks/skill.py --write`"
 
 plugin = json.loads((ROOT / ".claude-plugin/plugin.json").read_text(encoding="utf-8"))
 market = json.loads((ROOT / ".claude-plugin/marketplace.json").read_text(encoding="utf-8"))
