@@ -1,5 +1,6 @@
 //! Reads what changed from git.
 
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -10,13 +11,34 @@ pub struct Change {
     /// Line numbers in the current file, counted from 1.
     pub added: Vec<usize>,
     pub removed: Vec<String>,
+    pub hunks: Vec<Hunk>,
     /// True when the whole file is new, so every line counts as added.
     pub is_new: bool,
+}
+
+/// One place in a file where old lines were replaced with new ones.
+#[derive(Debug, Default, PartialEq)]
+pub struct Hunk {
+    /// Line numbers in the current file.
+    pub new: Range<usize>,
+    /// Positions in `Change::removed`.
+    pub old: Range<usize>,
 }
 
 impl Change {
     pub fn touches(&self, line: usize) -> bool {
         self.is_new || self.added.binary_search(&line).is_ok()
+    }
+
+    /// The place in the file that this new line belongs to.
+    pub fn hunk(&self, line: usize) -> Option<&Hunk> {
+        self.hunks.iter().find(|hunk| hunk.new.contains(&line))
+    }
+
+    /// The old lines that stood where this new line is now.
+    pub fn old_lines(&self, line: usize) -> &[String] {
+        let old = self.hunk(line).map(|hunk| hunk.old.clone());
+        old.and_then(|old| self.removed.get(old)).unwrap_or(&[])
     }
 
     pub fn has_extension(&self, ext: &str) -> bool {
@@ -146,6 +168,9 @@ fn parse(text: &str) -> Vec<Change> {
             old_left -= 1;
             if let Some(change) = changes.last_mut() {
                 change.removed.push(line[1..].to_string());
+                if let Some(hunk) = change.hunks.last_mut() {
+                    hunk.old.end += 1;
+                }
             }
         } else if new_left > 0 && line.starts_with('+') {
             new_left -= 1;
@@ -157,6 +182,13 @@ fn parse(text: &str) -> Vec<Change> {
             let mut parts = header.split(' ');
             old_left = range(parts.next()).1;
             (new_line, new_left) = range(parts.next());
+            if let Some(change) = changes.last_mut() {
+                let seen = change.removed.len();
+                change.hunks.push(Hunk {
+                    new: new_line..new_line + new_left,
+                    old: seen..seen,
+                });
+            }
         } else if line.starts_with("diff --git ") {
             changes.push(Change::default());
         } else if let (Some(path), Some(change)) = (

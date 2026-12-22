@@ -208,12 +208,17 @@ fn has_assert(code: &str) -> bool {
 }
 
 /// Tests, benches, examples and build scripts may panic freely. Also whole crates such
-/// as `test-utils` and `parser-tests`.
+/// as `test-utils` and `parser-tests`, and code that a program wrote.
 fn is_test_path(path: &str) -> bool {
     let is_test = |part: &str| {
         let name = part.trim_end_matches(".rs").replace('-', "_");
         let helper = ["test_util", "test_helper", "test_support"];
-        matches!(name.as_str(), "test" | "tests" | "benches" | "examples")
+        matches!(
+            name.as_str(),
+            "test" | "tests" | "benches" | "examples" | "fuzz" | "fixtures" | "e2e" | "generated"
+        ) || name.starts_with("doctest")
+            || name.ends_with("_e2e")
+            || name.ends_with("_testing")
             || name.ends_with("_test")
             || name.ends_with("_tests")
             || helper.iter().any(|start| name.starts_with(start))
@@ -272,7 +277,7 @@ fn rust_file(
             None => {}
         }
         if (code.contains("#[allow(") || code.contains("#![allow("))
-            && !line.in_quote
+            && !line.in_macro
             && !gives_reason(lines, i)
         {
             add(
@@ -291,7 +296,12 @@ fn rust_file(
         }
         for rule in RULES.iter().filter(|_| !in_test) {
             let hit = rule.needles.iter().any(|n| contains_call(code, n));
-            if hit && !(rule.name == "unwrap" && fine_to_unwrap(lines, i)) {
+            let fine = match rule.name {
+                "unwrap" => fine_to_unwrap(lines, i),
+                "escape-hatch" => code.contains("transmute") && has_safety_comment(lines, i),
+                _ => false,
+            };
+            if hit && !fine {
                 add(rule.level, rule.name, rule.why.into());
             }
         }
@@ -310,7 +320,20 @@ fn rust_file(
         }
         if !found.is_empty() {
             let moved = old.take(text.get(i).unwrap_or(&""));
-            found.retain(|(_, rule, _)| !moved || (*rule == "unsafe" && old.safety));
+            found.retain(|(_, rule, _)| {
+                let count = match *rule {
+                    "unwrap" => unwraps,
+                    "unsafe" => unsafe_blocks,
+                    _ => return !moved,
+                };
+                let edited = was_there(change, lines, number, count);
+                if edited && !moved {
+                    // This old line is used up. It cannot excuse a copy somewhere else.
+                    let mut before = change.old_lines(number).iter();
+                    before.any(|line| count(line) > 0 && old.take(line));
+                }
+                !edited && (!moved || (*rule == "unsafe" && old.safety))
+            });
         }
         out.extend(found.into_iter().map(|(level, rule, why)| Finding {
             level,
@@ -389,6 +412,33 @@ fn is_new_test(change: &Change, lines: &[Line], i: usize) -> bool {
 }
 
 /// `.lock().unwrap()`, also when rustfmt has put `.unwrap()` on a line of its own.
+fn unwraps(code: &str) -> usize {
+    code.matches(".unwrap").count() - code.matches(".unwrap_or").count()
+}
+
+fn unsafe_blocks(code: &str) -> usize {
+    usize::from(opens_unsafe(code))
+}
+
+/// Was the line only edited? Then its place has at least as many of these in the old
+/// lines as in the new ones, and nothing got worse.
+fn was_there(change: &Change, lines: &[Line], number: usize, count: fn(&str) -> usize) -> bool {
+    let Some(hunk) = change.hunk(number) else {
+        return false;
+    };
+    let old = lex::scan(&change.old_lines(number).join("\n"));
+    // An `unsafe` block that loses its explanation did get worse.
+    if old
+        .iter()
+        .any(|l| l.comment.to_ascii_uppercase().contains("SAFETY"))
+    {
+        return false;
+    }
+    let new = lines.iter().skip(hunk.new.start - 1).take(hunk.new.len());
+    let sum = |lines: &mut dyn Iterator<Item = &Line>| lines.map(|l| count(&l.code)).sum::<usize>();
+    sum(&mut old.iter()) >= sum(&mut new.into_iter())
+}
+
 fn fine_to_unwrap(lines: &[Line], i: usize) -> bool {
     let code = lines[i].code.trim();
     let before = if i > 0 { lines[i - 1].code.trim() } else { "" };
@@ -404,6 +454,10 @@ fn gives_reason(lines: &[Line], i: usize) -> bool {
     let mut names = String::new();
     for line in lines.iter().skip(i).take(12) {
         if line.code.contains("reason") || is_sentence(&line.comment) {
+            return true;
+        }
+        // The text in `.expect("...")` is the reason that Clippy cannot see.
+        if line.code.contains("allow(clippy::expect_used)") {
             return true;
         }
         names += &line.code;
@@ -427,12 +481,22 @@ fn is_sentence(comment: &str) -> bool {
     comment.split_whitespace().count() >= 2
 }
 
-/// Agents comment on everything, so a comment above counts only if it is about the lint.
+/// Agents comment on everything, so a comment above counts only if it is about the lint,
+/// or gives a reason.
 fn is_about(comment: &str, lints: &str) -> bool {
-    let comment = comment.to_ascii_lowercase().replace(' ', "_");
+    let comment = comment.to_ascii_lowercase();
+    let mut words = comment.split(|c: char| !c.is_alphanumeric());
+    if words.any(|word| matches!(word, "because" | "since" | "so" | "therefore" | "avoid")) {
+        return true;
+    }
+    let comment = comment.replace(' ', "_");
     let lints = lints.split(|c: char| !c.is_alphanumeric() && c != '_');
     let mut words = lints
         .filter(|name| !name.is_empty() && *name != "clippy")
+        .map(|name| match name {
+            "deprecated" => "deprecate", // people write "deprecates the old name"
+            _ => name,
+        })
         .chain(["allow", "lint", "clippy"]);
     comment.trim_matches('_').contains('_') && words.any(|word| comment.contains(word))
 }
@@ -535,6 +599,7 @@ fn manifest(path: &str, change: &Change, source: &str, out: &mut Vec<Finding>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::git::Hunk;
 
     fn audit(path: &str, source: &str) -> Vec<(&'static str, usize, Level)> {
         let change = Change {
@@ -648,6 +713,10 @@ mod tests {
             "#[allow(dead_code)] // only the Windows build calls it\nfn a() {}\n",
             "#[allow(\n    clippy::x, // the names come from the C header\n)]\nfn a() {}\n",
             "// We allow the old name for one more release.\n#[allow(deprecated)]\nfn a() {}\n",
+            "// Newer versions deprecate the old name.\n#[allow(deprecated)]\nfn a() {}\n",
+            "// Two calls to avoid a copy.\n#[allow(clippy::x)]\nfn a() {}\n",
+            "#[allow(clippy::expect_used)]\nlet a = b.expect(\"checked above\");\n",
+            "// `at` is from char_indices, so it is a boundary.\n#[allow(clippy::string_slice)]\nfn a() {}\n",
             "// too many arguments, but each is used once\n#[inline]\n#[allow(clippy::too_many_arguments)]\nfn a() {}\n",
         ];
         for src in fine {
@@ -717,6 +786,11 @@ mod tests {
             "src/test_helpers.rs",
             "src/json_test.rs",
             "build.rs",
+            "http/fuzz/fuzz_targets/request.rs",
+            "src/doctest_setup.rs",
+            "src/client/xds_e2e.rs",
+            "git2-testing/src/lib.rs",
+            "api/generated/user.pb.rs",
         ] {
             assert!(is_test_path(path), "{path}");
         }
@@ -759,6 +833,106 @@ mod tests {
         let lost = ["// SAFETY: checked", "unsafe { f() }"];
         assert_eq!(blamed(&lost), [2, 3, 4]);
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn an_edited_line_is_not_new() {
+        // The old lines and the new ones, both at line 1.
+        let blamed = |old: &str, new: &str| {
+            let count = new.lines().count();
+            let change = Change {
+                path: "src/a.rs".into(),
+                added: (1..=count).collect(),
+                removed: old.lines().map(String::from).collect(),
+                hunks: vec![Hunk {
+                    new: 1..1 + count,
+                    old: 0..old.lines().count(),
+                }],
+                is_new: false,
+            };
+            let (lines, mut out) = (lex::scan(new), Vec::new());
+            rust_file(
+                "src/a.rs",
+                &change,
+                &lines,
+                new,
+                &mut OldLines::default(),
+                &mut out,
+            );
+            out.iter().map(|f| f.rule).collect::<Vec<_>>()
+        };
+        assert!(blamed(
+            "a.lock().unwrap().pop().unwrap();",
+            "a.lock().pop().unwrap();"
+        )
+        .is_empty());
+        assert!(blamed("unsafe { f(a) }", "unsafe { f(b) }").is_empty());
+        assert!(blamed("// None: a.unwrap()\na.unwrap();", "b.unwrap();").is_empty());
+        // It must not hide what got worse.
+        assert_eq!(blamed("a?;", "a.unwrap();"), ["unwrap"]);
+        assert_eq!(blamed("a.unwrap_or(1);", "a.unwrap();"), ["unwrap"]);
+        assert_eq!(blamed("// a.unwrap()\na?;", "a.unwrap();"), ["unwrap"]);
+        assert_eq!(
+            blamed("a.unwrap();", "a.unwrap();\nb.unwrap();"),
+            ["unwrap"; 2]
+        );
+        assert_eq!(
+            blamed("// SAFETY: checked\nunsafe { f() }", "unsafe { f() }"),
+            ["unsafe"]
+        );
+        let lints = ["#[allow(dead_code)]", "#[allow(clippy::all)]"];
+        assert_eq!(blamed(lints[0], lints[1]), ["silenced-lint"]);
+        assert_eq!(blamed("todo!()", "todo!(\"later\")"), ["unfinished"]);
+    }
+
+    #[test]
+    fn a_transmute_needs_a_safety_comment() {
+        let src = "fn a() {\n    // SAFETY: same layout\n    unsafe { transmute(b) }\n}\n";
+        assert!(audit("src/a.rs", src).is_empty());
+        assert_eq!(audit("src/a.rs", &src.replace("SAFETY", "note")).len(), 2);
+    }
+
+    #[test]
+    fn an_old_line_excuses_only_one_new_line() {
+        // `a.unwrap()` stays inside of a new block, or is edited. The copy is new.
+        for first in ["{\n    a.unwrap();\n}", "b.unwrap();\n\n"] {
+            let new = format!("{first}\nfn copy() {{\n    a.unwrap();\n}}\n");
+            let change = Change {
+                path: "src/a.rs".into(),
+                added: (1..=6).collect(),
+                removed: vec!["a.unwrap();".into()],
+                hunks: vec![
+                    Hunk {
+                        new: 1..4,
+                        old: 0..1,
+                    },
+                    Hunk {
+                        new: 4..7,
+                        old: 1..1,
+                    },
+                ],
+                is_new: false,
+            };
+            let diff = Diff {
+                base: "HEAD".into(),
+                changes: vec![change],
+            };
+            let (lines, mut out) = (lex::scan(&new), Vec::new());
+            let mut old = OldLines::of(&diff);
+            rust_file(
+                "src/a.rs",
+                &diff.changes[0],
+                &lines,
+                &new,
+                &mut old,
+                &mut out,
+            );
+            assert_eq!(
+                out.iter().map(|f| f.line).collect::<Vec<_>>(),
+                [5],
+                "{first}"
+            );
+        }
     }
 
     #[test]

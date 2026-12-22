@@ -38,7 +38,7 @@ We took a small, clean project and planted 20 shortcuts and slips in it, one at 
 | `cargo test` and `cargo clippy -D warnings` | 1 of 20 | 0 |
 | `rustsure check` | **17 of 20** | **0** |
 
-We chose these cases ourselves, so also look at real code: in ten well-known projects that we had not used before, the audit stops 49 of 557 commits. We read them all. 33 are what it is meant to ask about, such as a new `unwrap()`, a lint silenced without a reason, or a removed test. 16 are false alarms, [explained openly](docs/results.md#real-commits).
+We chose these cases ourselves, so also look at real code: in ten well-known projects that we had not used before, the audit stops 49 of 600 commits. We read them all. 41 are what it is meant to ask about, such as a new `unwrap()`, a lint silenced without a reason, or a removed test. 8 are false alarms, [explained openly](docs/results.md#real-commits).
 
 [All 20 cases, including the 3 it misses](docs/results.md). Run it yourself in a minute: `python bench/planted/run.py`.
 

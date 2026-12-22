@@ -13,8 +13,8 @@ pub struct Line {
     pub comment: String,
     pub in_test: bool,
     pub in_async: bool,
-    /// Inside `quote!`: code that a macro writes into other projects.
-    pub in_quote: bool,
+    /// Inside `quote!` or `macro_rules!`: code that is written into other projects.
+    pub in_macro: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -29,7 +29,53 @@ enum State {
 pub fn scan(source: &str) -> Vec<Line> {
     let mut lines = split(source);
     mark_regions(&mut lines);
+    mark_macros(&mut lines);
     lines
+}
+
+const WRITES_CODE: &[&str] = &[
+    "quote!",
+    "quote_spanned!",
+    "parse_quote!",
+    "parse_quote_spanned!",
+    "macro_rules!",
+];
+
+/// Marks the lines from the bracket after such a macro to the one that closes it.
+fn mark_macros(lines: &mut [Line]) {
+    let mut named = false;
+    // The two brackets, and how many of them are open.
+    let mut open: Option<(char, char, usize)> = None;
+    for line in lines {
+        line.in_macro = open.is_some();
+        for (at, c) in line.code.char_indices() {
+            match &mut open {
+                Some((left, right, depth)) => {
+                    *depth += usize::from(c == *left);
+                    *depth -= usize::from(c == *right);
+                    if *depth == 0 {
+                        open = None;
+                    }
+                }
+                None => {
+                    let before = &line.code[..at];
+                    let starts_word = !before.ends_with(is_word);
+                    let rest = &line.code[at..];
+                    named |= starts_word && WRITES_CODE.iter().any(|name| rest.starts_with(name));
+                    let pair = match c {
+                        '{' => Some(('{', '}', 1)),
+                        '(' => Some(('(', ')', 1)),
+                        '[' => Some(('[', ']', 1)),
+                        _ => None,
+                    };
+                    if named && pair.is_some() {
+                        (open, named) = (pair, false);
+                        line.in_macro = true;
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn split(source: &str) -> Vec<Line> {
@@ -156,7 +202,6 @@ enum Region {
     Test,
     Async,
     Sync,
-    Quote,
 }
 
 /// What starts a thread or a place where blocking is allowed. A task takes a future,
@@ -178,8 +223,6 @@ fn mark_regions(lines: &mut [Line]) {
         let code = line.code.clone();
         let mut test = open.iter().any(|(r, _)| *r == Region::Test);
         let mut in_async = is_async(&open);
-        let quote = |open: &[(Region, usize)]| open.iter().any(|(r, _)| *r == Region::Quote);
-        let mut in_quote = quote(&open);
 
         let bytes = code.as_bytes();
         for i in 0..bytes.len() {
@@ -198,9 +241,6 @@ fn mark_regions(lines: &mut [Line]) {
                     || rest.starts_with("async |")
                 {
                     pending.push(Region::Async);
-                } else if rest.starts_with("quote!") || rest.starts_with("quote_spanned!") {
-                    pending.push(Region::Quote);
-                    in_quote = true;
                 } else if MAY_BLOCK.iter().any(|call| rest.starts_with(call))
                     || (rest.starts_with("fn ") && !code[..i].contains("async"))
                 {
@@ -215,12 +255,9 @@ fn mark_regions(lines: &mut [Line]) {
                     }
                     test |= open.iter().any(|(r, _)| *r == Region::Test);
                     in_async |= is_async(&open);
-                    in_quote |= quote(&open);
                 }
                 b'}' => {
                     open.retain(|(_, d)| *d < depth);
-                    // `quote!(...)` without a brace of its own ends with its block.
-                    pending.retain(|region| *region != Region::Quote);
                     depth = depth.saturating_sub(1);
                 }
                 // `#[cfg(test)] use foo;` or a trait method without a body.
@@ -230,14 +267,13 @@ fn mark_regions(lines: &mut [Line]) {
         }
         line.in_test = test || pending.contains(&Region::Test);
         line.in_async = in_async && !MAY_BLOCK.iter().any(|call| code.contains(call));
-        line.in_quote = in_quote || pending.contains(&Region::Quote);
     }
 }
 
 fn is_async(open: &[(Region, usize)]) -> bool {
     open.iter()
         .rev()
-        .find(|(r, _)| matches!(r, Region::Async | Region::Sync))
+        .find(|(r, _)| *r != Region::Test)
         .is_some_and(|(r, _)| *r == Region::Async)
 }
 
@@ -294,8 +330,13 @@ mod tests {
 
     #[test]
     fn knows_code_that_a_macro_writes() {
+        let marked = |src: &str| -> Vec<bool> { scan(src).iter().map(|l| l.in_macro).collect() };
         let src = "fn a() {\n  quote! {\n    x\n  }\n}\nfn b() { quote!(y) }\nfn c() {}";
-        let flags: Vec<bool> = scan(src).iter().map(|l| l.in_quote).collect();
-        assert_eq!(flags, [false, true, true, true, false, true, false]);
+        assert_eq!(marked(src), [false, true, true, true, false, true, false]);
+        let src = "quote_spanned!(at=>\n  let a = f(x);\n  { b }\n  c\n)\nmy_quote!(\n  d\n)";
+        let all = [true, true, true, true, true, false, false, false];
+        assert_eq!(marked(src), all);
+        let src = "macro_rules! m {\n  () => {\n    x\n  };\n}\nfn a() {}";
+        assert_eq!(marked(src), [true, true, true, true, true, false]);
     }
 }

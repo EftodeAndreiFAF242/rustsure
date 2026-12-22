@@ -12,7 +12,7 @@ python bench/planted/run.py
 
 ## 2. Real commits (`commits.py`)
 
-The audit on the last 60 commits of 24 well-known projects. Nothing of these projects is built or run. The commits are fixed, so this gives the same answer every time as well.
+The audit on the last 60 commits of 44 well-known projects. Nothing of these projects is built or run. The commits are fixed, so this gives the same answer every time as well.
 
 ```sh
 python bench/commits.py unseen -v
