@@ -169,6 +169,24 @@ fn old_warnings_are_not_blamed_on_new_work() {
 }
 
 #[test]
+fn a_lint_is_not_a_compile_error() {
+    let p = Project::new();
+    let twice = "pub fn quote(c: char) -> bool {\n    c == 'x' || c == 'x'\n}\n";
+    let test = "#[test]\nfn quotes() {\n    assert!(quote('y'));\n}\n";
+    p.write("src/new.rs", &format!("{twice}\n{test}"));
+    for deny in ["", "#![deny(clippy::eq_op)]\n"] {
+        p.write(
+            "src/lib.rs",
+            &format!("{deny}mod new;\npub use new::quote;\n{LIB}"),
+        );
+        let (code, text) = p.run(&["check"]);
+        assert_eq!(code, 1, "{text}");
+        // The failing test is the real problem, so it has to be seen.
+        has(&text, &["1 new warning(s)", "clippy::eq_op", "1 failed"]);
+    }
+}
+
+#[test]
 fn compile_errors_are_grouped_with_a_hint() {
     let p = Project::new();
     p.write(

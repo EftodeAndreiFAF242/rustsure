@@ -34,6 +34,8 @@ const EXTRA_LINTS: &[&str] = &[
     "clippy::cast_possible_truncation",
     "clippy::cast_possible_wrap",
     "clippy::cast_sign_loss",
+    // Errors by default. As warnings they do not stop the build and the tests.
+    "clippy::correctness",
     "clippy::dbg_macro",
     "clippy::let_underscore_future",
     "clippy::rc_mutex",
@@ -194,21 +196,26 @@ fn lint_stage(root: &Path, options: &Options, diff: &Diff) -> Result<Lint, Strin
         .output()
         .map_err(|e| format!("could not run cargo: {e}"))?;
     let all = diagnostics(&String::from_utf8_lossy(&out.stdout));
-    let (errors, warnings): (Vec<_>, Vec<_>) = all.into_iter().partition(|d| d.is_error);
+    // A project can turn a lint into an error. The code compiles all the same.
+    let only_a_lint = |d: &Diagnostic| d.code.starts_with("clippy::");
+    let stopped_by_lint = all.iter().any(|d| d.is_error && only_a_lint(d));
+    let (errors, warnings): (Vec<_>, Vec<_>) =
+        all.into_iter().partition(|d| d.is_error && !only_a_lint(d));
 
     if !errors.is_empty() {
         println!("  FAIL  lint    {} error(s)", errors.len());
         print_errors(&errors);
         return Ok(Lint::Broken);
     }
-    if !out.status.success() {
+    if !out.status.success() && !stopped_by_lint {
         // Not a code error: a broken manifest, a missing dependency, a failed build script.
         println!("  FAIL  build   cargo stopped before compiling this project");
         print_tail(&String::from_utf8_lossy(&out.stderr), 20);
         return Ok(Lint::Broken);
     }
 
-    let (new, old): (Vec<_>, Vec<_>) = warnings.into_iter().partition(|w| is_new(diff, w));
+    let warnings = warnings.into_iter().filter(|w| !float_to_int(&w.message));
+    let (new, old): (Vec<_>, Vec<_>) = warnings.partition(|w| is_new(diff, w));
     let ignored = if old.is_empty() {
         String::new()
     } else {
@@ -234,6 +241,15 @@ fn lint_stage(root: &Path, options: &Options, diff: &Diff) -> Result<Lint, Strin
         println!("        ... {} more", new.len() - MAX_WARNINGS);
     }
     Ok(Lint::Warnings)
+}
+
+/// `as` is the only way from a float to a whole number, and it stops at the limits
+/// of the type. A warning that no code can satisfy helps nobody.
+fn float_to_int(message: &str) -> bool {
+    let types = message.strip_prefix("casting `f64` to `");
+    types
+        .or_else(|| message.strip_prefix("casting `f32` to `"))
+        .is_some_and(|to| to.starts_with(['i', 'u']))
 }
 
 fn is_new(diff: &Diff, w: &Diagnostic) -> bool {
@@ -579,6 +595,19 @@ fn kill_tree(child: &mut Child) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_casts_that_have_a_better_way_are_reported() {
+        assert!(float_to_int(
+            "casting `f64` to `i64` may truncate the value"
+        ));
+        assert!(!float_to_int(
+            "casting `f64` to `f32` may truncate the value"
+        ));
+        assert!(!float_to_int(
+            "casting `u64` to `u32` may truncate the value"
+        ));
+    }
 
     #[test]
     fn adds_up_every_test_binary() {
