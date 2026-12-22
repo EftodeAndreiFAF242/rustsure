@@ -186,6 +186,32 @@ fn a_lint_is_not_a_compile_error() {
     }
 }
 
+fn copy(from: &Path, to: &Path) {
+    if from.is_dir() {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap().flatten() {
+            if entry.file_name() != "target" {
+                copy(&entry.path(), &to.join(entry.file_name()));
+            }
+        }
+    } else {
+        std::fs::copy(from, to).unwrap();
+    }
+}
+
+/// `npx skills add` also puts a copy into `agent/skills`, which is not hidden.
+#[test]
+fn an_installed_copy_of_rustsure_is_not_the_project() {
+    let p = Project::new();
+    let skill = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    copy(skill, &p.0.join("agent/skills/rustsure"));
+    let (code, text) = p.run(&["check"]);
+    assert_eq!(code, 0, "{text}");
+    has(&text, &["0 changed file(s)"]);
+    let (_, text) = p.run(&["scan"]);
+    assert!(!text.contains("port-from"), "{text}");
+}
+
 #[test]
 fn fix_corrects_only_changed_lines() {
     let p = Project::new();
