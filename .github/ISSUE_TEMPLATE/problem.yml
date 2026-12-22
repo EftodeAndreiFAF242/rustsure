@@ -1,0 +1,20 @@
+name: Something does not work
+description: An error, a wrong answer, or an installation that fails
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What you ran, and what came out
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+  - type: input
+    id: system
+    attributes:
+      label: System
+      description: Windows, macOS or Linux, the output of `rustc --version`, and the version of rustsure
