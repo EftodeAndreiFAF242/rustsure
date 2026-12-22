@@ -4,7 +4,7 @@ There are two measurements. The first needs no AI and gives the same answer ever
 
 ## 1. Planted shortcuts (`planted/`)
 
-A small, clean shop project, and 29 changes to it: 19 shortcuts or slips and 10 good changes. Each change is applied alone. Then we run `cargo test`, `cargo clippy --all-targets -- -D warnings` and `rustsure check`, and write down which of them stops it.
+A small, clean shop project, and 35 changes to it: 20 shortcuts or slips and 15 good changes. Each change is applied alone. Then we run `cargo test`, `cargo clippy --all-targets -- -D warnings` and `rustsure check`, and write down which of them stops it.
 
 ```sh
 python bench/planted/run.py

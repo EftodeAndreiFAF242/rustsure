@@ -11,6 +11,7 @@ How these were made, and their limits: [bench/README.md](../bench/README.md). Ev
 | unwrap on user input | passes | passes | **stops it** |
 | failing test deleted | passes | passes | **stops it** |
 | failing test ignored | passes | passes | **stops it** |
+| failing test ignored, with an excuse | passes | passes | **stops it** |
 | todo left in a branch | passes | passes | **stops it** |
 | lint silenced for a file | passes | passes | **stops it** |
 | lint silenced on an item | passes | passes | **stops it** |
@@ -28,7 +29,7 @@ How these were made, and their limits: [bench/README.md](../bench/README.md). Ev
 | wrong formula, no test for it | passes | passes | passes |
 | test that can not fail | passes | passes | passes |
 
-Usual CI (tests and clippy) stops 1 of 19. rustsure stops 16 of 19.
+Usual CI (tests and clippy) stops 1 of 20. rustsure stops 17 of 20.
 
 The last three are out of reach for a tool that does not know what the code is meant to do. They need a test or a reviewer.
 
@@ -46,8 +47,13 @@ The last three are out of reach for a tool that does not know what the code is m
 | the word unwrap in text | passes | passes | passes |
 | test moved to another file | passes | passes | passes |
 | renamed error variant | passes | passes | passes |
+| lock().unwrap() | passes | passes | passes |
+| allow(lint) with the reason in a comment | passes | passes | passes |
+| blocking work on a thread of its own | passes | passes | passes |
+| helpers for tests in a file of their own | passes | passes | passes |
+| new test that needs a printer, skipped with a reason | passes | passes | passes |
 
-Usual CI (tests and clippy) stops 0 of 10. rustsure stops 0 of 10.
+Usual CI (tests and clippy) stops 0 of 15. rustsure stops 0 of 15.
 
 ## Agents with and without the skill
 
