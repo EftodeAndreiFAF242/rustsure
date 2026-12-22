@@ -36,6 +36,13 @@ jobs:
       - run: rustup toolchain install 1.74 --profile minimal
       - run: cargo +1.74 build --manifest-path skills/rustsure/tool/Cargo.toml
 
+  package: # what `cargo install` gets: the tool alone, without the folders around it
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo package --locked --manifest-path skills/rustsure/tool/Cargo.toml
+
   guides:
     runs-on: ubuntu-latest
     steps:
