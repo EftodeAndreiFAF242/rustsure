@@ -47,6 +47,12 @@ const GUIDES: &[(&[&str], &str)] = &[
     ),
 ];
 
+/// For every project, whatever it uses. Small models lose a whole round with it.
+const ALWAYS: &str = "\
+every Rust project
+  - **`as` between number types** cuts bits off without a word, and the check reports it. Write `u32::try_from(n)`, or `u64::from(n)` where every value fits.
+";
+
 /// What the dependencies and the files say about a project.
 #[derive(Default)]
 struct Found {
@@ -119,7 +125,8 @@ impl Found {
         });
         let guides = self.guides.iter();
         let guides = guides.map(|guide| format!("\n{}\n{}", title(guide), most_often_wrong(guide)));
-        ports.chain(guides).collect()
+        let all: String = ports.chain(guides).collect();
+        format!("{ALWAYS}{all}")
     }
 }
 
@@ -234,12 +241,15 @@ pub fn run(root: &Path) -> Result<(), String> {
     }
     println!("  extra cargo tools: {}", tools.join(", "));
 
-    let mistakes = found.mistakes(place);
-    if !mistakes.is_empty() {
-        print!(
-            "\nread these guides before you write code. What goes wrong most often:\n{mistakes}"
-        );
-    }
+    let first = if found.guides.is_empty() && found.ports.is_empty() {
+        ""
+    } else {
+        "read these guides before you write code. "
+    };
+    print!(
+        "\n{first}What goes wrong most often:\n\n{}",
+        found.mistakes(place)
+    );
     Ok(())
 }
 
