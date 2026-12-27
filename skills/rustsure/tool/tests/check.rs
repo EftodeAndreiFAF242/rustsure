@@ -208,6 +208,29 @@ fn a_clone_without_the_history_is_not_judged() {
 }
 
 #[test]
+fn more_steps_back_than_there_are_commits_mean_the_first_one() {
+    let p = Project::new("young");
+    let all = ["audit", "--base", "HEAD~20"];
+    let one = "0 changed files compared with the first commit (there is only 1)";
+    expect(p.run(&all), 0, &[one]);
+    p.add("src/lib.rs", UNWRAP);
+    p.commit();
+    p.add("src/lib.rs", HONEST);
+    p.commit();
+    let three = "1 changed file compared with the first commit (there are only 3)";
+    expect(p.run(&all), 1, &[three, "unwrap"]);
+    expect(p.run(&["audit", "--base", "HEAD~2"]), 1, &["with HEAD~2"]);
+    expect(p.run(&["audit", "--base", "HEAD~x"]), 3, &["does not know"]);
+
+    // Here nobody knows how many there are.
+    let clone = Project::new("young-shallow");
+    let from = format!("file://{}", p.0.display()).replace('\\', "/");
+    clone.git(&["clone", "-q", "--depth", "2", &from, "copy"]);
+    let result = clone.run(&[&all[..], &["--dir", "copy"]].concat());
+    expect(result, 3, &["does not know", "fetch-depth: 0"]);
+}
+
+#[test]
 fn a_repository_that_git_refuses_to_read_is_not_judged_whole() {
     let p = Project::new("owner");
     p.add("src/lib.rs", UNWRAP);
