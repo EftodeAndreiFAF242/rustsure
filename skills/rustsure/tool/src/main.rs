@@ -32,7 +32,7 @@ rustsure: look up real APIs, run the checks, catch the shortcuts
   rustsure init                     write the steps into AGENTS.md, for models that do not open skills
   rustsure original                 for a port: turn the real answers of the Python, JavaScript
                                     or TypeScript program into Rust tests
-  rustsure drive <task> -- <agent>  lead any agent through write, check, fix and review
+  rustsure drive <task> -- <agent>  lead any agent through write, check, fix, test, review
                                     (<task> is text or a file; <agent> is its command,
                                     which gets the prompt on stdin or in place of {})
 
@@ -45,7 +45,8 @@ options
   --allow-fewer-tests   accept that tests were removed on purpose
   --github              also mark the lines of the pull request, in GitHub Actions
   --dir <path>          run in another folder
-  --rounds <n>          drive: start the agent at most this often (default 8)
+  --rounds <n>          drive: at most this many rounds of work (default 8). A round in
+                        which nothing changes does not count
   --minutes <n>         drive: stop a round after this time (default 30)
   --original <yes|no>   original, drive: may the original program be run? Without this,
                         only if it seems to change nothing outside of itself
@@ -128,12 +129,11 @@ fn parse(args: &[String]) -> Result<Args, String> {
         match arg.as_str() {
             "--base" => out.options.base = Some(value()?),
             "--dir" => out.dir = value()?.into(),
-            "--timeout" => match number(arg, &value()?)? {
-                0 => return Err(format!("{arg} wants at least 1 second")),
-                seconds => out.options.timeout = Duration::from_secs(seconds),
-            },
-            "--rounds" => out.rounds = number(arg, &value()?)?,
-            "--minutes" => out.minutes = number(arg, &value()?)?,
+            "--timeout" => {
+                out.options.timeout = Duration::from_secs(at_least_1(arg, &value()?)?.into());
+            }
+            "--rounds" => out.rounds = at_least_1(arg, &value()?)?,
+            "--minutes" => out.minutes = at_least_1(arg, &value()?)?,
             "--original" => {
                 out.original = match value()?.as_str() {
                     "yes" => Some(true),
@@ -180,9 +180,12 @@ fn with_values_apart(args: &[String]) -> Vec<String> {
     out
 }
 
-fn number<T: std::str::FromStr>(option: &str, text: &str) -> Result<T, String> {
-    text.parse()
-        .map_err(|_| format!("{option} wants a whole number, not `{text}`"))
+fn at_least_1(option: &str, text: &str) -> Result<u32, String> {
+    match text.parse() {
+        Ok(0) => Err(format!("{option} wants at least 1")),
+        Ok(number) => Ok(number),
+        Err(_) => Err(format!("{option} wants a whole number, not `{text}`")),
+    }
 }
 
 fn dispatch(args: &[String]) -> Result<ExitCode, String> {
@@ -207,7 +210,7 @@ fn dispatch(args: &[String]) -> Result<ExitCode, String> {
             let plan = drive::Plan {
                 task: &task,
                 agent: &args.options.cargo_args,
-                rounds: args.rounds.max(1),
+                rounds: args.rounds,
                 limit: Duration::from_secs(u64::from(args.minutes) * 60),
                 original: args.original,
             };
