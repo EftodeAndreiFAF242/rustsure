@@ -3,14 +3,14 @@
 
 use crate::audit::{self, counted, Level};
 use crate::format::{self, Found};
-use crate::git::{self, Diff};
+use crate::git::{self, Change, Diff};
 use crate::github::{self, Mark};
 use crate::json::Json;
 pub use crate::runner::kill_tree;
 use crate::runner::{self, End, Log};
-use std::collections::BTreeSet;
-use std::path::Path;
-use std::process::{Command, ExitCode, Output};
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
 use std::time::Duration;
 
 pub struct Options {
@@ -69,6 +69,14 @@ struct Diagnostic {
     file: String,
     line: usize,
     end: usize,
+    /// Other lines that this is about: the `.await` under a lock.
+    also: Vec<usize>,
+    /// The first line, as it stands in the file.
+    source: String,
+    /// The Cargo.toml of its package.
+    manifest: String,
+    /// The benchmark that this is about, if it is about one.
+    bench: Option<String>,
     rendered: String,
     help: Option<String>,
     edits: Vec<Edit>,
@@ -211,29 +219,130 @@ enum Lint {
     Broken,
 }
 
-/// Runs Clippy, or the compiler if there is no Clippy. True if it is there.
-fn lint(root: &Path, options: &Options) -> Result<(bool, Output), String> {
+struct Linted {
+    has_clippy: bool,
+    found: Vec<Diagnostic>,
+    /// It compiles.
+    ok: bool,
+    /// Benchmarks that only a nightly compiler takes.
+    left_out: usize,
+    /// What cargo said, and the errors that have no place in the code.
+    said: String,
+}
+
+/// Runs Clippy, or the compiler if there is no Clippy.
+fn lint(root: &Path, options: &Options, diff: &Diff) -> Result<Linted, String> {
     let has_clippy = Command::new("cargo")
         .args(["clippy", "--version"])
         .current_dir(root)
         .output()
         .is_ok_and(|o| o.status.success());
-    let mut command = Command::new("cargo");
-    command
-        .arg(if has_clippy { "clippy" } else { "check" })
-        .args(["--workspace", "--all-targets", "--message-format=json"])
-        .args(&options.cargo_args)
-        .current_dir(root);
-    if has_clippy {
-        command.arg("--");
-        for lint in EXTRA_LINTS {
-            command.args(["-W", lint]);
+    let run = |more: &[&str]| {
+        let mut command = Command::new("cargo");
+        command
+            .arg(if has_clippy { "clippy" } else { "check" })
+            .args(cargo_args(&options.cargo_args, false))
+            .arg("--message-format=json")
+            .args(more)
+            .current_dir(root);
+        if has_clippy {
+            command.arg("--");
+            for lint in EXTRA_LINTS {
+                command.args(["-W", lint]);
+            }
+            // Where warnings are errors, an old one would stop the build, and then
+            // nothing behind it is checked.
+            command.args(["--cap-lints", "warn"]);
+        }
+        command
+            .output()
+            .map_err(|e| format!("could not run cargo: {e}"))
+    };
+    let mut out = run(&[])?;
+    let mut found = diagnostics(&String::from_utf8_lossy(&out.stdout));
+
+    // `cargo test` does not build the benchmarks, so one that needs a nightly compiler
+    // is normal in a project that is fine. Cargo stops at it, so ask for the rest.
+    let nightly = |d: &Diagnostic| d.code == "E0554" && !is_new(diff, d);
+    let benches = found.iter().filter(|d| nightly(d));
+    if benches.filter(|d| d.bench.is_some()).count() > 0 {
+        let rest = run(&["--keep-going"])?;
+        if !rest.stdout.is_empty() {
+            out = rest;
+            found = diagnostics(&String::from_utf8_lossy(&out.stdout));
         }
     }
-    let out = command
-        .output()
-        .map_err(|e| format!("could not run cargo: {e}"))?;
-    Ok((has_clippy, out))
+    let benches = found.iter().filter(|d| nightly(d));
+    let left_out: BTreeSet<String> = benches.filter_map(|d| d.bench.clone()).collect();
+    found.retain(|d| !d.bench.as_ref().is_some_and(|b| left_out.contains(b)));
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let without_place = without_place(&stdout);
+    let explained = !left_out.is_empty() || found.iter().any(|d| d.is_error && d.is_lint());
+    Ok(Linted {
+        has_clippy,
+        ok: !found.iter().any(|d| d.is_error && !d.is_lint())
+            && (out.status.success() || explained && without_place.is_empty()),
+        left_out: left_out.len(),
+        said: String::from_utf8_lossy(&out.stderr).into_owned() + &without_place,
+        found,
+    })
+}
+
+/// What the user wants from cargo, in the form that the command takes. Clippy knows no
+/// names of tests, and nothing about how they run.
+fn cargo_args(wanted: &[String], for_tests: bool) -> Vec<String> {
+    const TAKE_A_VALUE: &[&str] = &[
+        "-p",
+        "--package",
+        "--exclude",
+        "-F",
+        "--features",
+        "--target",
+        "--target-dir",
+        "--profile",
+        "--bin",
+        "--example",
+        "--test",
+        "--bench",
+        "-j",
+        "--jobs",
+        "--config",
+        "-Z",
+        "--manifest-path",
+        "--color",
+    ];
+    const ONLY_FOR_TESTS: &[&str] = &["--doc", "--no-run", "--no-fail-fast"];
+    // What comes after a second `--` is for the test programs.
+    let options = || wanted.iter().take_while(|arg| *arg != "--");
+    let has = |names: &[&str]| {
+        let is_one = |arg: &String| names.iter().any(|name| arg.split('=').next() == Some(name));
+        options().any(is_one)
+    };
+    let mut args = Vec::new();
+    let mut add = |name: &str, unless: &[&str]| {
+        if !has(unless) {
+            args.push(name.to_string());
+        }
+    };
+    if !options().any(|arg| arg.starts_with("-p")) {
+        add("--workspace", &["--workspace", "--all", "--package"]);
+    }
+    if for_tests {
+        add("--no-fail-fast", &["--no-fail-fast"]);
+        args.extend_from_slice(wanted);
+        return args;
+    }
+    add("--all-targets", &["--all-targets"]);
+    let mut is_value = false;
+    for arg in options() {
+        let is_name = !arg.starts_with('-') && !is_value;
+        is_value = TAKE_A_VALUE.contains(&arg.as_str());
+        if !is_name && !ONLY_FOR_TESTS.contains(&arg.as_str()) {
+            args.push(arg.clone());
+        }
+    }
+    args
 }
 
 pub fn format(root: &Path) -> Result<(), String> {
@@ -256,25 +365,44 @@ pub fn formatted(root: &Path) -> bool {
 /// Applies the corrections that Clippy marks as safe, only on changed lines.
 /// One can lead to the next, for example an import that is no longer used.
 pub fn fix(root: &Path, options: &Options) -> Result<(), String> {
+    const ROUNDS: usize = 5;
     let tidy = formatted(root);
     let mut count = 0;
-    for _ in 0..4 {
+    let mut last: Option<(usize, Vec<Before>)> = None;
+    let mut only_clippy = false;
+    for round in 0..=ROUNDS {
         let diff = git::diff(root, options.base.as_deref())?;
-        let (_, out) = lint(root, options)?;
-        let mut found = diagnostics(&String::from_utf8_lossy(&out.stdout));
-        if found
-            .iter()
-            .any(|d| d.is_error && !d.code.starts_with("clippy::"))
-        {
-            break; // it does not compile, so nothing is certain
+        let linted = lint(root, options, &diff)?;
+        if !linted.ok {
+            // The code did not compile, or it does not any more: an import can look
+            // unused, and the tests need it. Then the last round is taken back.
+            let Some((applied, files)) = last.take() else {
+                break;
+            };
+            count -= applied;
+            for (path, bytes) in files {
+                let failed = |e| format!("could not restore {}: {e}", path.display());
+                std::fs::write(&path, bytes).map_err(failed)?;
+            }
+            if only_clippy {
+                break;
+            }
+            only_clippy = true;
+            continue;
         }
-        found.retain(|d| is_new(&diff, d));
-        let edits: Vec<&[Edit]> = found.iter().map(|d| &*d.edits).collect();
-        let applied = apply(root, &edits)?;
-        count += applied;
+        if round == ROUNDS {
+            break; // the last corrections are checked now
+        }
+        let (mut found, _) = split(root, &diff, linted.found);
+        found.retain(|d| !only_clippy || d.code.starts_with("clippy::"));
+        let edits = found.iter().map(|d| &*d.edits);
+        let edits: Vec<&[Edit]> = edits.filter(|e| only_changed_lines(&diff, e)).collect();
+        let (applied, files) = apply(root, &edits)?;
         if applied == 0 {
             break;
         }
+        count += applied;
+        last = Some((applied, files));
     }
     if count > 0 {
         if tidy {
@@ -290,13 +418,26 @@ pub fn fix(root: &Path, options: &Options) -> Result<(), String> {
 #[derive(Clone, PartialEq, Debug)]
 struct Edit {
     file: String,
+    /// The first and the last line of the piece.
+    lines: (usize, usize),
     start: usize,
     end: usize,
     text: String,
 }
 
+/// A correction can reach further than the warning: the end of an old block.
+fn only_changed_lines(diff: &Diff, edits: &[Edit]) -> bool {
+    edits.iter().all(|edit| {
+        let change = change_of(diff, &edit.file);
+        change.is_some_and(|c| (edit.lines.0..=edit.lines.1).all(|line| c.touches(line)))
+    })
+}
+
+/// A file as it was.
+type Before = (PathBuf, Vec<u8>);
+
 /// Every group is applied as a whole, or not at all if it touches another one.
-fn apply(root: &Path, groups: &[&[Edit]]) -> Result<usize, String> {
+fn apply(root: &Path, groups: &[&[Edit]]) -> Result<(usize, Vec<Before>), String> {
     let mut chosen: Vec<&Edit> = Vec::new();
     let mut count = 0;
     for group in groups.iter().filter(|group| !group.is_empty()) {
@@ -309,19 +450,24 @@ fn apply(root: &Path, groups: &[&[Edit]]) -> Result<usize, String> {
     // From the end to the start, so that the positions before stay right.
     chosen.sort_by_key(|edit| std::cmp::Reverse(edit.start));
     let files: BTreeSet<&str> = chosen.iter().map(|edit| edit.file.as_str()).collect();
+    let (mut before, mut after) = (Vec::new(), Vec::new());
     for name in files {
         let path = root.join(name);
-        let failed = |e: std::io::Error| format!("could not correct {name}: {e}");
-        let mut bytes = std::fs::read(&path).map_err(failed)?;
+        let mut bytes = std::fs::read(&path).map_err(|e| format!("could not read {name}: {e}"))?;
+        before.push((path, bytes.clone()));
         for edit in chosen.iter().filter(|edit| edit.file == name) {
             if edit.start > edit.end || edit.end > bytes.len() {
-                return Ok(0); // the file is not the one that Clippy has seen
+                return Ok((0, Vec::new())); // the file is not the one that Clippy has seen
             }
             bytes.splice(edit.start..edit.end, edit.text.bytes());
         }
-        std::fs::write(&path, bytes).map_err(failed)?;
+        after.push(bytes);
     }
-    Ok(count)
+    for ((path, _), bytes) in before.iter().zip(after) {
+        let failed = |e| format!("could not correct {}: {e}", path.display());
+        std::fs::write(path, bytes).map_err(failed)?;
+    }
+    Ok((count, before))
 }
 
 /// The correction, if there is exactly one and Clippy is sure of it.
@@ -340,8 +486,12 @@ fn edits(message: &Json) -> Vec<Edit> {
             return None;
         };
         let in_macro = !matches!(span.get("expansion"), Json::Null);
+        let (first, last) = (span.get("line_start").line(), span.get("line_end").line());
+        // A piece that ends before the first character of a line has nothing of it.
+        let ends_before = last > first && span.get("column_end").line() == 1;
         (sure && !in_macro).then(|| Edit {
-            file: span.get("file_name").str().replace('\\', "/"),
+            file: file_name(span),
+            lines: (first, last - usize::from(ends_before)),
             start: span.get("byte_start").line(),
             end: span.get("byte_end").line(),
             text: text.clone(),
@@ -352,6 +502,13 @@ fn edits(message: &Json) -> Vec<Edit> {
 }
 
 impl Diagnostic {
+    /// The compiler numbers its own errors. Lints have names, also when a project turns
+    /// them into errors.
+    fn is_lint(&self) -> bool {
+        let number = self.code.strip_prefix('E').unwrap_or("x");
+        !self.code.is_empty() && !number.bytes().all(|b| b.is_ascii_digit())
+    }
+
     fn mark(&self) -> Mark {
         let help = self.help.iter().map(|help| format!("\nhelp: {help}"));
         Mark {
@@ -370,13 +527,11 @@ fn lint_stage(
     diff: &Diff,
     marks: &mut Vec<Mark>,
 ) -> Result<Lint, String> {
-    let (has_clippy, out) = lint(root, options)?;
-    let all = diagnostics(&String::from_utf8_lossy(&out.stdout));
-    // A project can turn a lint into an error. The code compiles all the same.
-    let only_a_lint = |d: &Diagnostic| d.code.starts_with("clippy::");
-    let stopped_by_lint = all.iter().any(|d| d.is_error && only_a_lint(d));
-    let (errors, warnings): (Vec<_>, Vec<_>) =
-        all.into_iter().partition(|d| d.is_error && !only_a_lint(d));
+    let linted = lint(root, options, diff)?;
+    let (errors, warnings): (Vec<_>, Vec<_>) = linted
+        .found
+        .into_iter()
+        .partition(|d| d.is_error && !d.is_lint());
 
     if !errors.is_empty() {
         println!("  FAIL  lint    {}", counted(errors.len(), "error"));
@@ -384,24 +539,26 @@ fn lint_stage(
         marks.extend(errors.iter().map(Diagnostic::mark));
         return Ok(Lint::Broken);
     }
-    if !out.status.success() && !stopped_by_lint {
+    if !linted.ok {
         // Not a code error: a broken manifest, a missing dependency, a failed build script.
         println!("  FAIL  build   cargo stopped before compiling this project");
-        print_tail(&String::from_utf8_lossy(&out.stderr), 20);
+        print_tail(&without_progress(&linted.said), 20);
         return Ok(Lint::Broken);
     }
 
-    let warnings = warnings.into_iter().filter(|w| !float_to_int(&w.message));
-    let (new, old): (Vec<_>, Vec<_>) = warnings.partition(|w| is_new(diff, w));
+    let (new, old) = split(root, diff, warnings);
     let ignored = if old.is_empty() {
         String::new()
     } else {
         format!(" ({} on lines you did not touch, ignored)", old.len())
     };
-    let tool = if has_clippy {
-        ""
+    let tool = if !linted.has_clippy {
+        " (clippy is not installed: rustup component add clippy)".into()
+    } else if linted.left_out > 0 {
+        let benches = counted(linted.left_out, "benchmark");
+        format!(" ({benches} for a nightly compiler left out)")
     } else {
-        " (clippy is not installed: rustup component add clippy)"
+        String::new()
     };
     if new.is_empty() {
         println!("  ok    lint    0 new warnings{ignored}{tool}");
@@ -433,11 +590,87 @@ fn float_to_int(message: &str) -> bool {
         .is_some_and(|to| to.starts_with(['i', 'u']))
 }
 
+fn change_of<'a>(diff: &'a Diff, file: &str) -> Option<&'a Change> {
+    let same = |c: &&Change| c.path.to_string_lossy().replace('\\', "/") == file;
+    diff.changes.iter().find(same)
+}
+
 fn is_new(diff: &Diff, w: &Diagnostic) -> bool {
-    diff.changes.iter().any(|c| {
-        c.path.to_string_lossy().replace('\\', "/") == w.file
-            && (w.line..=w.end).any(|line| c.touches(line))
+    let Some(change) = change_of(diff, &w.file) else {
+        return false;
+    };
+    if w.also.iter().any(|line| change.touches(*line)) {
+        return true;
+    }
+    // What Clippy says about a whole block was mostly true before a line in the middle
+    // of it changed.
+    if w.code.starts_with("clippy::") {
+        return change.touches(w.line) || change.touches(w.end);
+    }
+    (w.line..=w.end).any(|line| change.touches(line))
+}
+
+/// Splits the warnings into those of this change and the old ones.
+fn split(
+    root: &Path,
+    diff: &Diff,
+    warnings: Vec<Diagnostic>,
+) -> (Vec<Diagnostic>, Vec<Diagnostic>) {
+    // A line that went away and is now somewhere else was moved, for example with its
+    // whole file. It is as old as before. Every old line counts once.
+    let mut gone: HashMap<&str, usize> = HashMap::new();
+    let rust = diff.changes.iter().filter(|c| c.has_extension("rs"));
+    for line in rust.flat_map(|c| &c.removed) {
+        *gone.entry(line.trim()).or_default() += 1;
+    }
+    let mut moved: HashMap<(String, usize), bool> = HashMap::new();
+    let mut allowed: HashMap<String, Vec<String>> = HashMap::new();
+    let root = root.join("Cargo.toml").to_string_lossy().into_owned();
+
+    let warnings = warnings.into_iter().filter(|w| !float_to_int(&w.message));
+    warnings.partition(|w| {
+        if !is_new(diff, w) {
+            return false;
+        }
+        // The lints that are switched on here must not overrule the project.
+        let mut allows = |manifest: &String| {
+            let read = || std::fs::read_to_string(manifest).unwrap_or_default();
+            let lints = allowed.entry(manifest.clone());
+            lints
+                .or_insert_with(|| allowed_lints(&read()))
+                .contains(&w.code)
+        };
+        if EXTRA_LINTS.contains(&w.code.as_str()) && (allows(&w.manifest) || allows(&root)) {
+            return false;
+        }
+        let place = (w.file.clone(), w.line);
+        !*moved.entry(place).or_insert_with(|| {
+            let left = gone.get_mut(w.source.trim()).filter(|n| **n > 0);
+            left.map(|n| *n -= 1).is_some()
+        })
     })
+}
+
+/// The lints of Clippy that a Cargo.toml switches off, for the package or the workspace.
+fn allowed_lints(manifest: &str) -> Vec<String> {
+    let mut section = "";
+    let mut lints = Vec::new();
+    for line in manifest.lines().map(str::trim) {
+        if let Some(name) = line.strip_prefix('[') {
+            section = name.trim_end_matches(']');
+            section = section.strip_prefix("workspace.").unwrap_or(section);
+        } else if let Some((key, value)) = line.split_once('=') {
+            let key = key.trim();
+            let name = match section {
+                "lints.clippy" => Some(key),
+                "lints" => key.strip_prefix("clippy."),
+                _ => None,
+            };
+            let name = name.filter(|_| value.contains("\"allow\""));
+            lints.extend(name.map(|name| format!("clippy::{name}")));
+        }
+    }
+    lints
 }
 
 /// The first piece of advice that says how to fix it, with the new code if it is short.
@@ -477,13 +710,28 @@ fn diagnostics(stdout: &str) -> Vec<Diagnostic> {
             .find(|s| s.get("is_primary").is_true());
         // "aborting due to 2 previous errors" and "3 warnings emitted" have no place.
         let Some(span) = span else { continue };
+        let code = m.get("code").get("code").str();
+        let target = message.get("target");
+        let is_bench = target.get("kind").list().iter().any(|k| k.str() == "bench");
+        let package = message.get("package_id").str();
+        let source = span.get("text").list().first().unwrap_or(&Json::Null);
         let d = Diagnostic {
             is_error: level != "warning",
-            code: m.get("code").get("code").str().to_string(),
+            code: code.to_string(),
             message: m.get("message").str().lines().next().unwrap_or("").into(),
-            file: span.get("file_name").str().replace('\\', "/"),
+            file: file_name(span),
             line: span.get("line_start").line(),
             end: span.get("line_end").line(),
+            also: if code.starts_with("clippy::await_holding") {
+                let notes = m.get("children").list().iter();
+                let places = notes.flat_map(|note| note.get("spans").list());
+                places.map(|span| span.get("line_start").line()).collect()
+            } else {
+                Vec::new()
+            },
+            source: source.get("text").str().into(),
+            manifest: message.get("manifest_path").str().into(),
+            bench: is_bench.then(|| format!("{package} {}", target.get("name").str())),
             rendered: m.get("rendered").str().into(),
             help: help(m),
             edits: edits(m),
@@ -494,6 +742,39 @@ fn diagnostics(stdout: &str) -> Vec<Diagnostic> {
         }
     }
     found
+}
+
+/// The errors that are not about a line of code: a linker that fails, a target that is
+/// not installed.
+fn without_place(stdout: &str) -> String {
+    let mut text = String::new();
+    for message in stdout.lines().filter_map(Json::parse) {
+        let m = message.get("message");
+        let rendered = m.get("rendered").str();
+        // "aborting due to 2 previous errors" says nothing new.
+        let is_summary = m.get("message").str().starts_with("aborting due to");
+        let is_error = m.get("level").str().starts_with("error");
+        if is_error && m.get("spans").list().is_empty() && !is_summary && !text.contains(rendered) {
+            text += rendered;
+        }
+    }
+    text
+}
+
+/// The file as git names it. A module with a path of its own comes as `src/../shared/a.rs`.
+fn file_name(span: &Json) -> String {
+    let name = span.get("file_name").str().replace('\\', "/");
+    let mut parts: Vec<&str> = Vec::new();
+    for part in name.split('/') {
+        match part {
+            "." => {}
+            ".." if parts.last().is_some_and(|last| !matches!(*last, ".." | "")) => {
+                parts.pop();
+            }
+            _ => parts.push(part),
+        }
+    }
+    parts.join("/")
 }
 
 /// One full example per error code, the rest as places. Thirty copies of one
@@ -611,8 +892,8 @@ enum Tests {
 fn test_stage(root: &Path, options: &Options, marks: &mut Vec<Mark>) -> Result<Tests, String> {
     let mut command = Command::new("cargo");
     command
-        .args(["test", "--workspace", "--no-fail-fast"])
-        .args(&options.cargo_args)
+        .arg("test")
+        .args(cargo_args(&options.cargo_args, true))
         .current_dir(root);
     let (end, log) = runner::run(command, options.timeout)?;
     if end == End::Silent {
@@ -836,17 +1117,69 @@ mod tests {
         std::fs::write(root.join("a.rs"), "let mut é = 1; let mut b = 2;").unwrap();
         let edit = |start, end, text: &str| Edit {
             file: "a.rs".into(),
+            lines: (1, 1),
             start,
             end,
             text: text.into(),
         };
         let (first, second) = ([edit(4, 8, "")], [edit(20, 24, "")]);
         let crossing = [edit(6, 10, "x"), edit(0, 1, "y")];
-        assert_eq!(apply(&root, &[&first, &crossing, &[], &second]), Ok(2));
+        let (count, before) = apply(&root, &[&first, &crossing, &[], &second]).unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(before[0].1, "let mut é = 1; let mut b = 2;".as_bytes());
         let text = std::fs::read_to_string(root.join("a.rs")).unwrap();
         assert_eq!(text, "let é = 1; let b = 2;");
-        assert_eq!(apply(&root, &[&[edit(5, 500, "")]]), Ok(0));
+        assert_eq!(apply(&root, &[&[edit(5, 500, "")]]).unwrap().0, 0);
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn each_command_gets_the_options_it_knows() {
+        let args = |text: &str, for_tests| {
+            let wanted: Vec<String> = text.split_whitespace().map(String::from).collect();
+            cargo_args(&wanted, for_tests).join(" ")
+        };
+        assert_eq!(args("", false), "--workspace --all-targets");
+        assert_eq!(args("", true), "--workspace --no-fail-fast");
+        let filter = "--features a,b halves --no-fail-fast -- --test-threads=1";
+        assert_eq!(
+            args(filter, false),
+            "--workspace --all-targets --features a,b"
+        );
+        assert_eq!(args(filter, true), format!("--workspace {filter}"));
+        assert_eq!(args("-p x", false), "--all-targets -p x");
+        assert_eq!(args("--package=x", true), "--no-fail-fast --package=x");
+        assert_eq!(
+            args("--workspace --all-targets", false),
+            "--workspace --all-targets"
+        );
+        assert_eq!(
+            args("--test t -- -p", false),
+            "--workspace --all-targets --test t"
+        );
+    }
+
+    #[test]
+    fn knows_a_lint_from_an_error() {
+        let is_lint = |code: &str| {
+            let json = format!(
+                r#"{{"reason":"compiler-message","message":{{"level":"error","code":{{"code":"{code}"}},"message":"m","rendered":"","spans":[{{"is_primary":true,"file_name":"src/../b/a.rs","line_start":4,"line_end":4}}]}}}}"#
+            );
+            let found = diagnostics(&json).remove(0);
+            assert_eq!(found.file, "b/a.rs");
+            found.is_lint()
+        };
+        assert!(is_lint("unused_variables") && is_lint("clippy::eq_op") && is_lint("Ex"));
+        assert!(!is_lint("E0382") && !is_lint(""));
+    }
+
+    #[test]
+    fn finds_the_lints_that_a_project_does_not_want() {
+        let manifest = "[lints.clippy]\npedantic = \"warn\"\ncast_sign_loss = { level = \"allow\", priority = 1 }\n[workspace.lints]\nclippy.dbg_macro = \"allow\"\nrust.unused = \"allow\"\n[features]\nx = [\"allow\"]\n";
+        assert_eq!(
+            allowed_lints(manifest),
+            ["clippy::cast_sign_loss", "clippy::dbg_macro"]
+        );
     }
 
     #[test]

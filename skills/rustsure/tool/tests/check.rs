@@ -25,6 +25,8 @@ mod tests {
 
 /// A shortcut for the audit.
 const UNWRAP: &str = "\npub fn first(v: &[u32]) -> u32 {\n    *v.first().unwrap()\n}\n";
+/// A warning for the lint stage.
+const CAST: &str = "\npub fn cut(v: u64) -> u8 {\n    v as u8\n}\n";
 const HONEST: &str = "\npub fn next(n: u32) -> u32 {\n    n.saturating_add(1)\n}\n";
 
 impl Project {
@@ -486,4 +488,195 @@ fn code_that_rustfmt_cannot_read_is_not_badly_formatted() {
     p.commit();
     let known = ["skip  fmt     rustfmt cannot read this", "verdict: PASS"];
     expect(p.run(&["check"]), 0, &known);
+}
+
+// ---- lints ----
+
+#[test]
+fn a_project_where_warnings_are_errors_can_have_old_ones() {
+    let p = Project::new("deny");
+    p.add("src/lib.rs", "\npub fn old() {\n    let x = 1;\n}\n");
+    p.commit();
+    p.add("src/lib.rs", HONEST);
+    let run = |flags: &str| {
+        let mut command = p.command(&["check", "--fast"]);
+        read(command.env("RUSTFLAGS", flags).output().unwrap())
+    };
+    expect(run("-Dwarnings"), 0, &["0 new warnings (2 on lines"]);
+    p.add("src/lib.rs", CAST);
+    let both = [
+        "1 new warning (2 on lines",
+        "clippy::cast_possible_truncation",
+    ];
+    expect(run("-Dwarnings"), 1, &both);
+}
+
+#[test]
+fn a_benchmark_for_nightly_does_not_stop_the_check() {
+    let p = Project::new("bench");
+    let bench = "#![feature(test)]\nextern crate test;\n\n#[bench]\nfn b(b: &mut test::Bencher) {\n    b.iter(|| demo::half(4));\n}\n";
+    p.write("benches/speed.rs", bench);
+    p.commit();
+    p.add("src/lib.rs", HONEST);
+    let mut command = p.command(&["check"]);
+    // On a nightly compiler there is nothing to see here.
+    let is_nightly = p.run(&["check", "--fast"]).1.contains("nightly 2");
+    if !is_nightly {
+        let known = [
+            "1 benchmark for a nightly compiler left out",
+            "verdict: PASS",
+        ];
+        expect(read(command.output().unwrap()), 0, &known);
+        // The rest is checked all the same.
+        p.add("src/lib.rs", CAST);
+        expect(p.run(&["check"]), 1, &["1 new warning", "1 benchmark"]);
+        // A new one is the work of this change.
+        p.write("benches/new.rs", bench);
+        expect(p.run(&["check"]), 1, &["E0554", "benches"]);
+    }
+}
+
+#[test]
+fn a_moved_file_brings_no_new_warnings() {
+    let p = Project::new("moved");
+    p.write("src/old.rs", CAST.trim_start());
+    p.add("src/lib.rs", "\nmod old;\npub use old::cut;\n");
+    p.commit();
+    p.git(&["mv", "src/old.rs", "src/fresh.rs"]);
+    let lib = p.read("src/lib.rs").replace("old", "fresh");
+    p.write("src/lib.rs", &lib);
+    expect(p.run(&["check"]), 0, &["0 new warnings", "verdict: PASS"]);
+    // The old line excuses one new line, not two.
+    p.add("src/fresh.rs", &CAST.replace("cut", "cut_again"));
+    expect(
+        p.run(&["check"]),
+        1,
+        &["2 new warnings (1 on lines", "src/fresh.rs:6"],
+    );
+}
+
+#[test]
+fn the_lints_that_a_project_switched_off_stay_off() {
+    let p = Project::new("lints table");
+    p.add(
+        "Cargo.toml",
+        "\n[lints.clippy]\ncast_possible_truncation = \"allow\"\n",
+    );
+    p.commit();
+    p.add("src/lib.rs", CAST);
+    expect(p.run(&["check"]), 0, &["0 new warnings (", "verdict: PASS"]);
+}
+
+#[test]
+fn a_change_inside_of_an_old_block_is_not_blamed_for_the_block() {
+    let p = Project::new("block");
+    let block = "
+pub fn old(a: u32, b: u32) -> u32 {
+    let mut sum = 0;
+    if a > 1 {
+        if b > 1 {
+            sum += 1;
+        }
+    }
+    sum
+}
+";
+    p.add("src/lib.rs", block);
+    p.commit();
+    p.write("src/lib.rs", &p.read("src/lib.rs").replace("+= 1", "+= 2"));
+    let changed = p.read("src/lib.rs");
+    expect(p.run(&["check", "--fix"]), 0, &["0 new warnings ("]);
+    assert_eq!(p.read("src/lib.rs"), changed);
+}
+
+#[test]
+fn a_new_await_under_an_old_lock_is_new() {
+    let p = Project::new("await");
+    let old = "
+pub async fn tick() {}
+
+pub async fn add(m: &std::sync::Mutex<u32>) -> u32 {
+    let mut guard = m.lock().expect(\"never poisoned\");
+    *guard += 1;
+    *guard
+}
+";
+    p.add("src/lib.rs", old);
+    p.commit();
+    let new = p
+        .read("src/lib.rs")
+        .replace("+= 1;", "+= 1;\n    tick().await;");
+    p.write("src/lib.rs", &new);
+    expect(p.run(&["check"]), 1, &["clippy::await_holding_lock"]);
+}
+
+#[test]
+fn a_module_with_a_path_of_its_own_is_checked() {
+    let p = Project::new("path");
+    p.write("shared/x.rs", HONEST.trim_start());
+    p.add("src/lib.rs", "\n#[path = \"../shared/x.rs\"]\npub mod x;\n");
+    p.commit();
+    p.add("shared/x.rs", CAST);
+    expect(p.run(&["check"]), 1, &["shared/x.rs:6  clippy::cast"]);
+}
+
+#[test]
+fn options_for_cargo_reach_the_right_command() {
+    let p = Project::new("options");
+    p.add("Cargo.toml", "members = [\"other\"]\n");
+    p.write(
+        "other/Cargo.toml",
+        "[package]\nname = \"other\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    p.write(
+        "other/src/lib.rs",
+        "pub fn broken() -> u8 {\n    \"no\"\n}\n",
+    );
+    p.commit();
+    expect(p.run(&["check"]), 1, &["E0308"]);
+    let member = [
+        "check",
+        "--",
+        "-p",
+        "demo",
+        "halves",
+        "--",
+        "--test-threads=1",
+    ];
+    expect(p.run(&member), 0, &["1 passed", "verdict: PASS"]);
+}
+
+#[test]
+fn an_error_without_a_place_is_shown() {
+    let p = Project::new("linker");
+    p.write(
+        "build.rs",
+        "#[link(name = \"not_there_at_all\")]\nextern \"C\" {\n    fn nope();\n}\n\nfn main() {\n    // SAFETY: it never gets as far as this\n    unsafe { nope() }\n}\n",
+    );
+    expect(p.run(&["check"]), 1, &["FAIL  build", "not_there_at_all"]);
+}
+
+#[test]
+fn fix_does_not_break_what_compiles() {
+    let p = Project::new("fix");
+    // Clippy calls this import unused, but the tests get it from here.
+    let lib = LIB.replace(
+        "assert_eq!(half(3), None);",
+        "assert_eq!(half(3), None);\n        assert!(HashMap::<u32, u32>::new().is_empty());",
+    );
+    let sloppy = "\npub fn one() -> i32 {\n    return 1;\n}\n";
+    p.write(
+        "src/lib.rs",
+        &format!("use std::collections::HashMap;\n\n{lib}{sloppy}"),
+    );
+    let (_, text) = p.run(&["check", "--fix"]);
+    has(
+        &text,
+        &["fixed lint    1 warning", "unused_imports", "1 passed"],
+    );
+    let fixed = p.read("src/lib.rs");
+    assert!(
+        fixed.starts_with("use std") && !fixed.contains("return 1"),
+        "{fixed}"
+    );
 }
