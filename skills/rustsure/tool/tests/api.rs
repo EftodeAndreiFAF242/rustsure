@@ -14,7 +14,7 @@ impl Project {
         let dir = std::env::temp_dir().join(format!("rustsure api {} {n}", std::process::id()));
         let p = Project(dir);
         let start =
-            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n";
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\nexclude = [\"shapes\", \"core\"]\n";
         p.write(
             "Cargo.toml",
             &format!("{start}\n[dependencies]\n{dependencies}"),
@@ -51,6 +51,132 @@ impl Drop for Project {
     }
 }
 
+fn has(text: &str, parts: &[&str]) {
+    for part in parts {
+        assert!(text.contains(part), "`{part}` is missing in:\n{text}");
+    }
+}
+
+/// `geo` is the crate `shapes` under another name, and takes a part from `shapes-core`.
+fn with_shapes() -> Project {
+    let p = Project::new("geo = { package = \"shapes\", path = \"shapes\" }\n");
+    let package = |name: &str, more: &str| {
+        format!("[package]\nname = \"{name}\"\nversion = \"0.2.0\"\nedition = \"2021\"\n{more}")
+    };
+    let more = "[features]\nsave = []\n[dependencies]\nshapes-core = { path = \"../core\" }\n";
+    p.write("shapes/Cargo.toml", &package("shapes", more));
+    p.write(
+        "shapes/src/lib.rs",
+        "\
+mod circle;
+mod helper;
+pub use circle::*;
+pub use shapes_core::{Side as Edge};
+#[cfg(feature = \"save\")]
+pub fn save(path: &str) {}
+#[cfg(test)]
+pub fn only_in_tests() {}
+#[macro_export]
+#[doc(alias = \"a\")]
+macro_rules! area { ($shape:expr) => { $shape.area() }; }
+macro_rules! shape { ($name:ident) => { pub fn $name(size: f64) -> Circle { todo!() } }; }
+shape!(small);
+",
+    );
+    p.write(
+        "shapes/src/circle.rs",
+        "\
+pub struct Circle { pub r: f64, id: u8 }
+pub type Round = Circle;
+impl Round {
+    /// Its area.
+    pub fn area(
+        &self,
+    ) -> f64 { 0.0 }
+    fn secret(&self) {}
+}
+impl Drop for Circle { fn drop(&mut self) {} }
+",
+    );
+    p.write("shapes/src/helper.rs", "pub fn helper() {}\n");
+    p.write("core/Cargo.toml", &package("shapes-core", ""));
+    p.write(
+        "core/src/lib.rs",
+        "pub enum Side { Left, Right { at: u8 } }\n",
+    );
+    p
+}
+
+#[test]
+fn api_shows_how_the_project_can_write_it() {
+    let p = with_shapes();
+    let api = |name: &str| p.run(&["api", "geo", name]).1;
+    has(
+        &api("Circle"),
+        &[
+            "shapes 0.2.0",
+            "src/circle.rs:1  pub struct Circle   // shapes::Circle",
+            "public fields: pub r: f64\n",
+            "src/circle.rs:5  pub fn area(&self) -> f64   // in impl Round",
+        ],
+    );
+    has(&api("Circle::area"), &["pub fn area(&self) -> f64"]);
+    // From another crate, and under another name.
+    has(
+        &api("Edge"),
+        &[
+            "core/src/lib.rs:1  pub enum Side   // shapes::Edge",
+            "variants: Left, Right { at: u8 }",
+        ],
+    );
+    has(&api("area!"), &["area!($shape:expr)   // shapes::area"]);
+    has(
+        &api("small"),
+        &[
+            "shape!(small)   // a macro writes this item",
+            "pub fn $name(size: f64) -> Circle",
+        ],
+    );
+}
+
+#[test]
+fn api_never_offers_what_cannot_be_used() {
+    let p = with_shapes();
+    let api = |name: &str| p.run(&["api", "geo", name]).1;
+    has(
+        &api("save"),
+        &["(needs the feature `save`, off in this project)"],
+    );
+    has(
+        &api("helper"),
+        &["no public item", "it is not public or hidden from the docs"],
+    );
+    has(&api("secret"), &["no public item"]);
+    has(&api("only_in_tests"), &["no public item"]);
+    has(
+        &api("Circle::perimeter"),
+        &[
+            "`shapes::Circle` (src/circle.rs:1) has no `perimeter` of its own",
+            "The type implements: Drop",
+        ],
+    );
+}
+
+#[test]
+fn api_does_not_send_anybody_to_a_wrong_crate() {
+    let p = with_shapes();
+    let (code, text) = p.run(&["api", "shpaes", "Circle"]);
+    has(&text, &["Did you mean `shapes`?"]);
+    assert!(code == 3 && !text.contains("cargo add"), "{text}");
+    // Only a crate that this project uses itself can be named in its code.
+    has(
+        &p.run(&["api", "shapes_core", "Side"]).1,
+        &["note: this project does not depend on", "pub enum Side"],
+    );
+    let (_, text) = p.run(&["api", "std", "Vec"]);
+    assert!(!text.contains("cargo add"), "{text}");
+}
+
 #[test]
 fn scan_does_not_need_the_toolchain_of_the_project() {
     let p = Project::new("");
@@ -60,6 +186,7 @@ fn scan_does_not_need_the_toolchain_of_the_project() {
         code == 0 && text.contains("demo 0.1.0  edition 2021"),
         "{text}"
     );
+    has(&text, &["`u32::try_from(n)`"]);
     let (code, text) = p.run(&["init"]);
     assert!(code == 0 && p.0.join("AGENTS.md").is_file(), "{text}");
 }

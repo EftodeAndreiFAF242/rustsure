@@ -202,6 +202,12 @@ impl Crate {
         }
     }
 
+    /// What a macro of this crate writes where it is called.
+    pub fn written_by(&self, name: &str) -> &[Item] {
+        let place = self.macros.get(name);
+        place.map_or(&[], |(m, i)| &self.modules[*m].items[*i].inside)
+    }
+
     /// The state of something that is not in the list of a module: an `impl`, a variant.
     fn state(&self, module: usize, item: &Item) -> State {
         let all = [self.modules[module].cfg.as_slice(), &item.cfg].concat();
@@ -238,8 +244,9 @@ pub struct Crates<'a> {
     methods: RefCell<HashMap<usize, Rc<Impls>>>,
 }
 
-/// For each type the positions of its `impl` blocks.
-pub type Impls = HashMap<Target, Vec<usize>>;
+/// For each type the positions of its `impl` blocks, and the name that the block uses:
+/// the type itself or an alias of it.
+pub type Impls = HashMap<Target, Vec<(usize, Target)>>;
 
 /// Names that were looked up on the way, with what they are. Two modules can import
 /// all of each other: a name that is still being looked up counts as not found.
@@ -492,6 +499,28 @@ impl<'a> Crates<'a> {
         out
     }
 
+    /// What a module offers, with the path that was used for the module.
+    pub fn inside(&self, module: &Public) -> Vec<Public> {
+        let Target::Module(c, m) = module.target else {
+            return Vec::new();
+        };
+        let list = self.exports(c, m, &mut Offers::new());
+        let list = list.iter().map(|one| Public {
+            path: format!("{}::{}", module.path, one.path),
+            off: one.off.clone().or_else(|| module.off.clone()),
+            ..one.clone()
+        });
+        list.collect()
+    }
+
+    /// Does this macro only put a condition on the items in it?
+    pub fn is_gate(&self, target: Target, name: &str) -> bool {
+        match target {
+            Target::Item(c, ..) => self.get(c).known.gates.contains_key(name),
+            _ => false,
+        }
+    }
+
     /// The names that a module offers to others. `known` has the modules that were
     /// asked before; one that is still being asked offers nothing yet.
     fn exports(&self, c: usize, m: usize, known: &mut Offers) -> Rc<Vec<Public>> {
@@ -604,6 +633,22 @@ impl<'a> Crates<'a> {
         named
     }
 
+    /// The type behind an alias: `impl Table` can stand for `impl Map<String, Value>`.
+    pub fn real(&self, target: Target, depth: usize) -> Vec<Target> {
+        let alias = |item: &Item| (item.kind == Kind::Type).then(|| item.path.clone());
+        let (Target::Item(c, m, _), Some(Some(path))) = (target, self.with(target, alias)) else {
+            return vec![target];
+        };
+        let found = self.resolve(c, m, &path);
+        if found.is_empty() || depth > 5 {
+            return vec![target]; // an alias for something of the standard library
+        }
+        found
+            .into_iter()
+            .flat_map(|t| self.real(t, depth + 1))
+            .collect()
+    }
+
     /// The `impl` blocks of a crate, sorted by the type they are for.
     pub fn impls(&self, c: usize) -> Rc<Impls> {
         if let Some(found) = self.methods.borrow().get(&c) {
@@ -615,8 +660,10 @@ impl<'a> Crates<'a> {
             if item.path.is_empty() || krate.state(*m, item) == State::Gone {
                 continue;
             }
-            for target in self.resolve(c, *m, &item.path) {
-                out.entry(target).or_default().push(i);
+            for named in self.resolve(c, *m, &item.path) {
+                for target in self.real(named, 0) {
+                    out.entry(target).or_default().push((i, named));
+                }
             }
         }
         let out = Rc::new(out);

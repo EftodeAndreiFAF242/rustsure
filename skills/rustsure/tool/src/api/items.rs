@@ -55,6 +55,16 @@ pub struct Item {
     pub plain: bool,
 }
 
+impl Item {
+    /// The macro that this item stands in, like `bitflags!`.
+    pub fn written_by(&self) -> Option<&str> {
+        self.cfg.iter().rev().find_map(|condition| match condition {
+            Cfg::Macro(name) => Some(name.as_str()),
+            _ => None,
+        })
+    }
+}
+
 /// `file` is the name that is shown for it.
 pub fn read(source: &str, file: &str) -> Vec<Item> {
     let tokens = Tokens::read(source);
@@ -202,6 +212,12 @@ impl Reader<'_> {
                     match kind {
                         Kind::Trait => self.items(body, &inner, &mut new.inside),
                         Kind::Enum => self.parts(body, Kind::Variant, &mut new.inside),
+                        // `bitflags! { pub struct Keys: u8 { const SHIFT = 1; } }`
+                        _ if t.text(self.attributes(body.start, &mut Attributes::default()))
+                            == "const" =>
+                        {
+                            self.items(body, &inner, &mut new.inside);
+                        }
                         _ => self.parts(body, Kind::Field, &mut new.inside),
                     }
                 }
@@ -343,7 +359,7 @@ impl Reader<'_> {
         };
         let body = t.inside(open);
         let next = t.after(open);
-        let mut new = item(Kind::Call, name, short(&t.join(at..next.min(end)), 2000));
+        let mut new = item(Kind::Call, name, short(&t.join(at..next.min(end)), 20_000));
         new.plain = body.is_empty();
         let mut inner = place.clone();
         inner.cfg = new.cfg.clone();
@@ -424,7 +440,13 @@ impl Reader<'_> {
                 name = t.after(name);
             }
             let next = self.until_sign(first, body.end, ",");
-            if (public || kind == Kind::Variant) && t.is_word(name) {
+            // `$( $name, )+` in the body of a macro
+            if t.text(first) == "$" && t.text(first + 1) == "(" {
+                self.parts(t.inside(first + 1), kind, out);
+                at = next + 1;
+                continue;
+            }
+            if (public || kind == Kind::Variant) && !self.name(name).is_empty() {
                 out.push(Item {
                     kind,
                     name: self.name(name),
@@ -646,7 +668,10 @@ impl Reader<'_> {
         }
         let mut path = Vec::new();
         if t.text(at) == "[" {
-            return (vec!["slice".into()], t.after(at));
+            let inside = t.inside(at);
+            let array = self.until_sign(inside.start, inside.end, ";") < inside.end;
+            let name = if array { "array" } else { "slice" };
+            return (vec![name.into()], t.after(at));
         }
         if t.text(at) == ":" && t.text(at + 1) == ":" {
             path.push(String::new()); // `::serde`: a crate for certain
@@ -719,5 +744,127 @@ pub fn short(text: &str, limit: usize) -> String {
     match text.char_indices().nth(limit) {
         Some((at, _)) => format!("{} ...", text[..at].trim_end()),
         None => text.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn one(source: &str) -> Item {
+        let mut all = read(source, "lib.rs");
+        assert_eq!(all.len(), 1, "{all:#?}");
+        all.remove(0)
+    }
+
+    #[test]
+    fn reads_a_signature_over_many_lines() {
+        let text = "/// Doc { }\n#[must_use]\npub async fn send<T>(\n    &self, // the {\n    value: [T; { 1 + 1 }],\n) -> Result<(), T>\nwhere\n    T: Fn(u8) -> u8,\n{ if a { b } }";
+        let item = one(text);
+        assert_eq!((item.kind, item.public, item.line), (Kind::Fn, true, 3));
+        assert_eq!(
+            item.text,
+            "pub async fn send<T>(&self, value: [T; { 1 + 1 }]) -> Result<(), T> where T: Fn(u8) -> u8"
+        );
+    }
+
+    #[test]
+    fn finds_type_and_trait_of_an_impl() {
+        let impl_of = |text: &str| {
+            let item = one(text);
+            (item.name, item.path.join("::"))
+        };
+        assert_eq!(
+            impl_of("impl<T: Fn() -> u8> a::B<T> { }"),
+            ("".into(), "a::B".into())
+        );
+        let text =
+            "unsafe impl<'a, T> fmt::Display for &'a mut B<T> where T: for<'b> Fn(&'b u8) {}";
+        assert_eq!(impl_of(text), ("Display".into(), "B".into()));
+        assert_eq!(impl_of("impl<T> [T] {}").1, "slice");
+        assert_eq!(impl_of("impl<T, const N: usize> [T; N] {}").1, "array");
+    }
+
+    #[test]
+    fn reads_the_leaves_of_a_use() {
+        let list = read(
+            "pub use a::{self, b::{C as D, E}, f::*, r#G as _};",
+            "lib.rs",
+        );
+        let names: Vec<String> = list
+            .iter()
+            .map(|i| format!("{} = {}", i.name, i.path.join("::")))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "a = a",
+                "D = a::b::C",
+                "E = a::b::E",
+                "* = a::f",
+                "_ = a::G"
+            ]
+        );
+    }
+
+    #[test]
+    fn shows_only_public_fields_and_every_variant() {
+        let item = one("pub struct P { pub x: Vec<(u8, u8)>, y: u8, pub(crate) z: u8 }");
+        let names = |item: &Item| {
+            item.inside
+                .iter()
+                .map(|i| i.text.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&item), ["pub x: Vec<(u8, u8)>"]);
+        let item = one("pub enum E { A = 1 << 2, B(u8, u8), #[doc(hidden)] C { x: u8 } }");
+        assert_eq!(names(&item), ["A = 1 << 2", "B(u8, u8)", "C { x: u8 }"]);
+        assert!(item.inside[2].hidden);
+        // `bitflags!` has constants there.
+        let list = read(
+            "bitflags! { pub struct F: u8 { const A = 1; const B = 2; } }",
+            "lib.rs",
+        );
+        assert_eq!(names(&list[1]), ["const A = 1", "const B = 2"]);
+    }
+
+    #[test]
+    fn reads_what_macros_are_about() {
+        let gate =
+            one("macro_rules! cfg_rt { ($($i:item)*) => { $( #[cfg(feature = \"rt\")] $i )* } }");
+        assert_eq!(gate.gate, Some(Cfg::All(vec![Cfg::Feature("rt".into())])));
+        let makes = one(
+            "#[macro_export]\nmacro_rules! f { ($n:ident) => { pub fn $n() {} }; (@in) => {} }",
+        );
+        assert!(makes.public && makes.inside[0].name == "$n");
+        assert_eq!(makes.text, "f!($n:ident)");
+        let derive = one("#[proc_macro_derive(Row, attributes(row))]\npub fn derive_row(input: TokenStream) -> TokenStream {}");
+        assert_eq!(derive.name, "Row");
+        assert_eq!(derive.text, "#[derive(Row)]   with the attributes: row");
+    }
+
+    #[test]
+    fn a_condition_applies_to_all_that_is_in_it() {
+        let text = "cfg_if! { if #[cfg(unix)] { pub fn a() {} } else { pub fn b() {} } }";
+        let list = read(text, "lib.rs");
+        let unix = Cfg::Flag("unix".into());
+        assert_eq!(list[1].cfg, std::slice::from_ref(&unix));
+        assert_eq!(list[2].cfg, [Cfg::All(vec![unix]).not()]);
+    }
+
+    #[test]
+    fn broken_code_does_not_hang_it() {
+        for text in [
+            "pub fn",
+            "impl",
+            "pub use a::{",
+            "macro_rules! x",
+            "}}}",
+            "pub struct A {",
+            "#[",
+            "$(",
+        ] {
+            read(text, "lib.rs");
+        }
     }
 }

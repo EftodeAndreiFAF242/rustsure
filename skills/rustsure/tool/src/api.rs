@@ -8,7 +8,7 @@ mod tokens;
 
 use crate::json::Json;
 use cfg::State;
-use crates::{Crates, Public, Target};
+use crates::{Crate, Crates, Public, Target};
 use items::{short, Item, Kind};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -152,6 +152,20 @@ impl Query {
             name: parts.pop().unwrap_or_default(),
             above: parts,
         }
+    }
+
+    /// What stands in front of the name, as a question of its own.
+    fn owner(&self) -> Option<Query> {
+        let (name, above) = self.above.split_last()?;
+        Some(Query {
+            above: above.to_vec(),
+            name: name.clone(),
+        })
+    }
+
+    fn fits_path(&self, path: &str) -> bool {
+        let (above, name) = path.rsplit_once("::").unwrap_or(("", path));
+        self.fits(above, name)
     }
 
     /// Does `tokio::sync::Mutex` end with what was asked for?
@@ -399,6 +413,18 @@ fn line(item: &Item, place: &str, state: &State) -> String {
 
 /// The members of a type or trait that pass the test. An alias has those of its type.
 fn members(crates: &Crates, target: Target, wanted: &dyn Fn(&Item) -> bool) -> Vec<Member> {
+    let real = crates.real(target, 0).into_iter();
+    real.flat_map(|real| members_of(crates, real, target, wanted))
+        .collect()
+}
+
+/// `asked`: the type itself, or the alias that the question was about.
+fn members_of(
+    crates: &Crates,
+    target: Target,
+    asked: Target,
+    wanted: &dyn Fn(&Item) -> bool,
+) -> Vec<Member> {
     let Target::Item(c, m, i) = target else {
         return Vec::new();
     };
@@ -410,25 +436,10 @@ fn members(crates: &Crates, target: Target, wanted: &dyn Fn(&Item) -> bool) -> V
     ) {
         return Vec::new();
     }
-    if item.kind == Kind::Type {
-        let real = crates.resolve(c, m, &item.path);
-        let real = real.into_iter().filter(|t| *t != target);
-        return real.flat_map(|t| members(crates, t, wanted)).collect();
-    }
-    let mut out = Vec::new();
-    let mut add = |part: &Item, owner: &str, mut cfg: Vec<cfg::Cfg>| {
-        if !part.public || part.hidden || part.kind == Kind::Call || !wanted(part) {
-            return;
-        }
-        cfg.extend(part.cfg.clone());
-        let state = cfg::state(&cfg, &krate.known);
-        if state != State::Gone {
-            out.push(Member {
-                item: part.clone(),
-                owner: owner.into(),
-                state,
-            });
-        }
+    let mut found = Members {
+        krate: &krate,
+        wanted,
+        list: Vec::new(),
     };
     let owner = if item.kind == Kind::Trait {
         item.text.as_str()
@@ -436,23 +447,107 @@ fn members(crates: &Crates, target: Target, wanted: &dyn Fn(&Item) -> bool) -> V
         ""
     };
     for part in &item.inside {
-        add(part, owner, Vec::new());
+        found.add(part, owner, &[]);
     }
     let impls = crates.impls(c);
     let blocks = impls.get(&target).into_iter().flatten();
-    let mut blocks: Vec<&(usize, Item)> = blocks.map(|i| &krate.impls[*i]).collect();
-    blocks.retain(|(_, block)| block.name.is_empty());
+    // `impl Table` and `impl DeTable` can be for the same type with other arguments.
+    let blocks = blocks.filter(|(_, named)| [target, asked].contains(named) || asked == target);
+    let mut blocks: Vec<&(usize, Item)> = blocks.map(|(i, _)| &krate.impls[*i]).collect();
     blocks.sort_by_key(|(_, block)| block.file != item.file); // the main ones first
     for (module, block) in blocks {
-        let cfg = [krate.modules[*module].cfg.as_slice(), &block.cfg].concat();
-        for part in &block.inside {
-            add(part, &block.text, cfg.clone());
+        found.add_block(*module, block);
+    }
+    found.done()
+}
+
+/// Collects the members of one type.
+struct Members<'a> {
+    krate: &'a Crate,
+    wanted: &'a dyn Fn(&Item) -> bool,
+    list: Vec<Member>,
+}
+
+impl Members<'_> {
+    fn add(&mut self, part: &Item, owner: &str, above: &[cfg::Cfg]) {
+        if !part.public || part.hidden || part.kind == Kind::Call || !(self.wanted)(part) {
+            return;
+        }
+        let state = cfg::state(&[above, &part.cfg].concat(), &self.krate.known);
+        if state != State::Gone {
+            self.list.push(Member {
+                item: part.clone(),
+                owner: owner.into(),
+                state,
+            });
         }
     }
-    // Another version of the same method, for a system that this is not.
-    let on = out.iter().filter(|m| m.state == State::On);
-    let on: BTreeSet<_> = on.map(|m| (m.item.name.clone(), m.owner.clone())).collect();
-    out.retain(|m| m.state == State::On || !on.contains(&(m.item.name.clone(), m.owner.clone())));
+
+    /// The items of an `impl`, also those that a macro writes into it.
+    fn add_block(&mut self, module: usize, block: &Item) {
+        if !block.name.is_empty() {
+            return; // of a trait
+        }
+        let krate = self.krate;
+        let cfg = [krate.modules[module].cfg.as_slice(), &block.cfg].concat();
+        for part in &block.inside {
+            self.add(part, &block.text, &cfg);
+            if part.kind == Kind::Call {
+                let owner = format!("{} by the macro {}!", block.text, part.name);
+                for made in krate.written_by(&part.name) {
+                    self.add(made, &owner, &cfg);
+                }
+            }
+        }
+    }
+
+    fn done(self) -> Vec<Member> {
+        let mut out = self.list;
+        // Another version of the same method, for a system that this is not.
+        let on = out.iter().filter(|m| m.state == State::On);
+        let on: BTreeSet<_> = on.map(|m| (m.item.name.clone(), m.owner.clone())).collect();
+        out.retain(|m| {
+            m.state == State::On || !on.contains(&(m.item.name.clone(), m.owner.clone()))
+        });
+        out
+    }
+}
+
+/// `str::trim`: the types that are part of the language have no line of their own.
+const PRIMITIVES: &[&str] = &[
+    "str", "slice", "array", "char", "bool", "i8", "i16", "i32", "i64", "i128", "isize", "u8",
+    "u16", "u32", "u64", "u128", "usize", "f16", "f32", "f64", "f128",
+];
+
+/// The methods of these types that the question is about, from all parts of the library.
+fn of_primitives(crates: &Crates, all: &[Package], query: &Query) -> Vec<Member> {
+    let mut out: Vec<Member> = Vec::new();
+    let asked = |name: &str| query.above.last().map_or(true, |above| above == name);
+    for primitive in PRIMITIVES.iter().filter(|name| asked(name)) {
+        for index in 0..all.len() {
+            let krate = crates.get(index);
+            let mut found = Members {
+                krate: &krate,
+                wanted: &|item| item.name == query.name,
+                list: Vec::new(),
+            };
+            let blocks = krate.impls.iter();
+            let blocks = blocks.filter(|(_, b)| b.path.len() == 1 && b.path[0] == *primitive);
+            for (module, block) in blocks {
+                found.add_block(*module, block);
+            }
+            for new in found.done() {
+                // One macro writes the methods of all numbers.
+                let same = |old: &&mut Member| {
+                    old.item.line == new.item.line && old.item.file == new.item.file
+                };
+                match out.iter_mut().find(same) {
+                    Some(old) => old.owner += &format!(", {primitive}"),
+                    None => out.push(new),
+                }
+            }
+        }
+    }
     out
 }
 
@@ -489,7 +584,16 @@ fn state(crates: &Crates, path: &Public) -> State {
 }
 
 fn answer(crates: &Crates, all: &[Package], index: usize, query: &Query) -> Vec<String> {
-    let known = paths(crates.public(index));
+    find(crates, all, index, &paths(crates.public(index)), query)
+}
+
+fn find(
+    crates: &Crates,
+    all: &[Package],
+    index: usize,
+    known: &BTreeMap<Target, Vec<Public>>,
+    query: &Query,
+) -> Vec<String> {
     let mut out = Vec::new();
     let mut open = Vec::new();
 
@@ -508,6 +612,17 @@ fn answer(crates: &Crates, all: &[Package], index: usize, query: &Query) -> Vec<
         };
         exact.extend(list.iter().find(last));
     }
+    // `prop::collection::vec`: a module that is offered in two places is listed in one.
+    let inside = match (exact.is_empty(), query.owner()) {
+        (true, Some(owner)) => {
+            let all = known.values().flatten().filter(|p| !p.hidden);
+            let modules = all.filter(|p| owner.fits_path(&p.path));
+            let inside = modules.flat_map(|p| crates.inside(p));
+            inside.filter(|p| query.fits_path(&p.path)).collect()
+        }
+        _ => Vec::new(),
+    };
+    exact.extend(&inside);
     exact.sort_by_key(|p| {
         (
             p.off.is_some(),
@@ -519,15 +634,17 @@ fn answer(crates: &Crates, all: &[Package], index: usize, query: &Query) -> Vec<
         if kind(crates, path.target) == Kind::Use {
             open.push(*path);
         } else {
-            out.extend(whole(crates, all, path, &known));
+            out.extend(whole(crates, all, path, known));
         }
     }
     let named = |item: &Item| item.name == query.name;
-    let methods = every_member(crates, &known, &named, &|path| {
-        query.fits(path, &query.name)
-    });
+    let methods = every_member(crates, known, &named, &|path| query.fits(path, &query.name));
     let seen = out.len();
     out.extend(methods.iter().map(|(path, member)| member.line(path)));
+    if STANDARD.contains(&all[index].name.as_str()) {
+        let more = of_primitives(crates, all, query);
+        out.extend(more.iter().map(|member| member.line("")));
+    }
     if out.len() > MAX_HITS.max(seen) {
         let more = out.len() - MAX_HITS.max(seen);
         out.truncate(MAX_HITS.max(seen));
@@ -552,7 +669,7 @@ fn answer(crates: &Crates, all: &[Package], index: usize, query: &Query) -> Vec<
         first.append(&mut out);
         out = first;
     }
-    let similar = similar(crates, &known, query);
+    let similar = similar(crates, known, query);
     let names: Vec<String> = similar.keys().cloned().collect();
     if !out.is_empty() {
         if !names.is_empty() {
@@ -561,11 +678,28 @@ fn answer(crates: &Crates, all: &[Package], index: usize, query: &Query) -> Vec<
         return out;
     }
 
+    if !query.above.is_empty() {
+        out = on_the_type(crates, known, query);
+        let above = query.above.join("::");
+        if out.is_empty() {
+            out.push(format!(
+                "nothing has the exact path `{above}::{}`.",
+                query.name
+            ));
+        }
+        let name = Query {
+            above: Vec::new(),
+            name: query.name.clone(),
+        };
+        out.push(format!("Everywhere in this crate, `{}` is:", name.name));
+        out.extend(find(crates, all, index, known, &name));
+        return out;
+    }
     out.push(format!(
         "no public item matches `{}` in this version.",
         query.name
     ));
-    out.extend(private(crates, index, &query.name));
+    out.extend(private(crates, index, known, &query.name));
     out.extend(elsewhere(crates, all, index, query));
     // A part of a name is a fair question too: show the lines if they are few.
     if similar.len() <= MAX_SIMILAR {
@@ -574,6 +708,66 @@ fn answer(crates: &Crates, all: &[Package], index: usize, query: &Query) -> Vec<
         out.push(format!("similar names: {}", list(&names)));
     }
     out
+}
+
+/// `TcpStream::read_exact`: the type is there, but the method comes from somewhere else.
+fn on_the_type(
+    crates: &Crates,
+    known: &BTreeMap<Target, Vec<Public>>,
+    query: &Query,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(owner) = query.owner() else {
+        return out;
+    };
+    let is_type =
+        |p: &&Public| !p.hidden && kind(crates, p.target) != Kind::Mod && owner.fits_path(&p.path);
+    let types: Vec<&Public> = known
+        .values()
+        .filter_map(|l| l.iter().find(is_type))
+        .collect();
+    for path in types.iter().take(3) {
+        let place = crates.with(path.target, |i| format!("{}:{}", i.file, i.line));
+        out.push(format!(
+            "`{}` ({}) has no `{}` of its own.",
+            path.path,
+            place.unwrap_or_default(),
+            query.name
+        ));
+        let traits = traits(crates, path.target);
+        if !traits.is_empty() {
+            let traits = list(&traits);
+            out.push(format!(
+                "  A trait can have it. The type implements: {traits}"
+            ));
+        }
+        let by = crates.with(path.target, |i| i.written_by().map(String::from));
+        // A macro like `cfg_net!` only puts a condition on it.
+        if let Some(name) = by
+            .flatten()
+            .filter(|name| !crates.is_gate(path.target, name))
+        {
+            out.push(format!(
+                "  The macro {name}! writes this type and can add methods that are not in the source."
+            ));
+        }
+        out.extend(derefs(crates, path.target));
+    }
+    out
+}
+
+/// The traits that a type has an `impl` for in its own crate.
+fn traits(crates: &Crates, target: Target) -> Vec<String> {
+    let Target::Item(c, ..) = target else {
+        return Vec::new();
+    };
+    let krate = crates.get(c);
+    let impls = crates.impls(c);
+    let real = crates.real(target, 0).into_iter();
+    let blocks = real.flat_map(|t| impls.get(&t).cloned().unwrap_or_default());
+    let names = blocks.map(|(i, _)| krate.impls[i].1.name.clone());
+    let names = names.filter(|name| !name.is_empty() && !name.starts_with('!'));
+    names.collect::<BTreeSet<_>>().into_iter().collect()
 }
 
 fn list(names: &[String]) -> String {
@@ -698,7 +892,8 @@ fn derefs(crates: &Crates, target: Target) -> Option<String> {
     };
     let krate = crates.get(c);
     let impls = crates.impls(c);
-    let blocks = impls.get(&target)?.iter().map(|i| &krate.impls[*i].1);
+    let blocks = impls.get(&target)?.iter();
+    let blocks = blocks.map(|(i, _)| &krate.impls[*i].1);
     let mut blocks = blocks.filter(|block| block.name == "Deref");
     let to = blocks.find_map(|b| b.inside.iter().find(|i| i.name == "Target"))?;
     let to = to.text.split_once('=')?.1.trim();
@@ -742,19 +937,41 @@ fn by_macro(crates: &Crates, index: usize, name: &str) -> Vec<String> {
     let krate = crates.get(index);
     let mut calls: Vec<(&Item, &str)> = Vec::new();
     let mut texts: Vec<(&Item, &str)> = Vec::new();
-    // As an argument of its own, not as a part of a path.
+    // As an argument of its own, not as a part of a path or a call.
     let has = |text: &str| {
-        let is_word = |c: char| c.is_alphanumeric() || c == '_' || c == ':';
+        let is_word = |c: char| c.is_alphanumeric() || c == '_' || c == ':' || c == '.';
         text.split(|c| !is_word(c)).any(|word| word == name)
+    };
+    let all = || krate.modules.iter().flat_map(|m| &m.items);
+    let written = |macro_name: &str| {
+        let found = all().find(|i| i.kind == Kind::Macro && i.name == macro_name)?;
+        let inner = found
+            .inside
+            .iter()
+            .flat_map(|i| [i].into_iter().chain(&i.inside));
+        Some(
+            inner
+                .filter(|i| i.name.starts_with('$') && i.public)
+                .collect::<Vec<_>>(),
+        )
     };
     let writes = |item: &Item| {
         let items = ["fn ", "struct ", "enum ", "mod ", "use ", "impl "];
+        // One without a name such as `$name` in its text does not write this item.
         !items.iter().any(|word| item.text.contains(word))
+            && written(&item.name).map_or(true, |list| !list.is_empty())
     };
-    let own = krate.modules.iter().flat_map(|m| &m.items).map(|i| (i, ""));
+    let own = all().map(|i| (i, ""));
     let blocks = krate.impls.iter().map(|(_, block)| block);
     let blocks = blocks.flat_map(|b| b.inside.iter().map(move |i| (i, b.text.as_str())));
     for (item, owner) in own.chain(blocks) {
+        // `builder_methods! { fn with_padding(padding: Padding); }`
+        let given = item
+            .written_by()
+            .filter(|by| !krate.known.gates.contains_key(*by));
+        if let (true, false, Some(by)) = (item.name == name, item.public, given) {
+            texts.push((item, by));
+        }
         match item.kind {
             Kind::Call if has(&item.text) && writes(item) => calls.push((item, owner)),
             Kind::Macro => {
@@ -777,23 +994,14 @@ fn by_macro(crates: &Crates, index: usize, name: &str) -> Vec<String> {
             "{}:{}  {text}   // a macro writes this item{place}",
             item.file, item.line
         ));
-        let items = krate.modules.iter().flat_map(|m| &m.items);
-        let mut made = items.filter(|i| i.kind == Kind::Macro && i.name == item.name);
-        for i in made.next().map(|m| &m.inside).into_iter().flatten() {
-            if i.name.starts_with('$') && i.public {
-                out.push(format!(
-                    "  {}:{}  {}",
-                    i.file,
-                    i.line,
-                    short(&i.text, MAX_TEXT)
-                ));
-            }
+        for i in written(&item.name).into_iter().flatten().take(4) {
+            let text = short(&i.text, MAX_TEXT);
+            out.push(format!("  {}:{}  {text}", i.file, i.line));
         }
     }
-    let written = texts.iter().take(8);
+    let texts = texts.iter().take(8);
     out.extend(
-        written
-            .map(|(item, name)| line(item, &format!("written by the macro {name}!"), &State::On)),
+        texts.map(|(item, name)| line(item, &format!("written by the macro {name}!"), &State::On)),
     );
     out
 }
@@ -814,10 +1022,26 @@ fn around(text: &str, name: &str) -> String {
 }
 
 /// Something with this name that other crates cannot use.
-fn private(crates: &Crates, index: usize, name: &str) -> Option<String> {
+fn private(
+    crates: &Crates,
+    index: usize,
+    known: &BTreeMap<Target, Vec<Public>>,
+    name: &str,
+) -> Option<String> {
     let krate = crates.get(index);
-    let mut items = krate.modules.iter().flat_map(|m| &m.items);
-    let item = items.find(|i| i.name == name && !matches!(i.kind, Kind::Use | Kind::Call))?;
+    let modules = krate.modules.iter().enumerate();
+    let mut items = modules.flat_map(|(m, module)| {
+        let items = module.items.iter().enumerate();
+        items.map(move |(i, item)| (Target::Item(index, m, i), item))
+    });
+    let open = |target: &Target| {
+        known
+            .get(target)
+            .is_some_and(|l| l.iter().any(|p| !p.hidden))
+    };
+    let (_, item) = items.find(|(target, item)| {
+        item.name == name && !matches!(item.kind, Kind::Use | Kind::Call) && !open(target)
+    })?;
     Some(format!(
         "{}:{} has a `{name}`, but it is not public or hidden from the docs. Do not use it.",
         item.file, item.line
@@ -834,9 +1058,7 @@ fn elsewhere(crates: &Crates, all: &[Package], index: usize, query: &Query) -> V
     for other in direct.into_iter().filter(|i| *i != index) {
         let known = paths(crates.public(other));
         for list in known.values() {
-            let best = list
-                .iter()
-                .find(|p| !p.hidden && p.path.rsplit("::").next() == Some(&query.name));
+            let best = list.iter().find(|p| !p.hidden && query.fits_path(&p.path));
             let Some(best) = best else { continue };
             let item = crates.with(best.target, |i| (i.kind, short(&i.text, MAX_TEXT)));
             if let Some((_, text)) = item.filter(|(kind, _)| *kind != Kind::Use) {
