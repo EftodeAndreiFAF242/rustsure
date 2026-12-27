@@ -790,3 +790,25 @@ fn a_report_has_no_colours_in_it() {
     assert!(code == 1 && text.contains("no protoc"), "{text}");
     assert!(!text.contains('\u{1b}'), "{text:?}");
 }
+
+#[test]
+fn a_change_next_to_the_project_is_mentioned() {
+    let p = Project::new("next to it");
+    for name in ["app", "shared"] {
+        let manifest = PACKAGE.replace("NAME", name) + "\n[workspace]\n";
+        p.write(&format!("{name}/Cargo.toml"), &manifest);
+        p.write(&format!("{name}/src/lib.rs"), "");
+    }
+    p.commit();
+    let (_, text) = p.run(&["audit", "--dir", "app"]);
+    assert!(!text.contains("note:"), "{text}");
+    p.write("shared/src/lib.rs", UNWRAP.trim_start());
+    p.write("shared/src/new.rs", UNWRAP.trim_start());
+    for command in [&["audit"][..], &["check", "--fast"]] {
+        let (_, text) = p.run(&[command, &["--dir", "app"]].concat());
+        has(
+            &text,
+            &["2 changed Rust files outside", "shared/src/lib.rs"],
+        );
+    }
+}

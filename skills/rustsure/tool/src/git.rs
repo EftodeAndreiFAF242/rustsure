@@ -218,6 +218,29 @@ pub fn diff(root: &Path, base: Option<&str>) -> Result<Diff, String> {
     Ok(Diff { base, changes })
 }
 
+/// Changed Rust files of the repository that are not in the folder of this project, for
+/// example of a library next to it. The project may well use them.
+pub fn outside(root: &Path, base: Option<&str>) -> Vec<String> {
+    let folder = folder(root);
+    let Ok((_, start)) = start(root, base) else {
+        return Vec::new();
+    };
+    if folder.is_empty() {
+        return Vec::new();
+    }
+    let changed = ["diff", "--name-only", "-z", "--no-renames", "--no-relative"];
+    let changed = git(root, &[&changed[..], &[&start, "--", ":/"]].concat());
+    let new = ["ls-files", "--others", "--exclude-standard", "--full-name"];
+    let new = git(root, &[&new[..], &["-z", "--", ":/"]].concat());
+    let names = changed.unwrap_or_default() + &new.unwrap_or_default();
+    let names = names.split_terminator('\0').filter(|name| {
+        let path = Path::new(name);
+        let ours = name.starts_with(&folder) || is_hidden(path) || is_installed_copy(path);
+        name.ends_with(".rs") && !ours
+    });
+    names.map(String::from).collect()
+}
+
 /// The changed lines, whatever the user has set for the look of `git diff`.
 fn patch(root: &Path, start: &str, more: &[&str], paths: &[&str]) -> Result<String, String> {
     let options = [

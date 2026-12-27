@@ -106,6 +106,7 @@ fn stages(root: &Path, options: &Options, marks: &mut Vec<Mark>) -> Result<Verdi
     if diff.changes.is_empty() {
         println!("note: nothing changed. To judge committed work, pass --base <branch>.");
     }
+    note_outside(root, options);
 
     let mut failed = false;
     if !options.fast {
@@ -143,6 +144,15 @@ fn stages(root: &Path, options: &Options, marks: &mut Vec<Mark>) -> Result<Verdi
         Tests::NoneRan if !options.allow_no_tests => Verdict::Unproven,
         _ => Verdict::Pass,
     })
+}
+
+/// A change next to the project is not judged. Nobody should have to guess that.
+fn note_outside(root: &Path, options: &Options) {
+    let files = git::outside(root, options.base.as_deref());
+    if let Some(first) = files.first() {
+        let count = counted(files.len(), "changed Rust file");
+        println!("note: {count} outside of this project not judged, for example {first}. Run it there too (--dir).");
+    }
 }
 
 enum Verdict {
@@ -825,6 +835,7 @@ pub fn only_audit(root: &Path, options: &Options) -> Result<ExitCode, String> {
         counted(diff.changes.len(), "changed file"),
         diff.base
     );
+    note_outside(root, options);
     let mut marks = Vec::new();
     let ok = audit_stage(root, options, &diff, &mut marks);
     if options.github {
