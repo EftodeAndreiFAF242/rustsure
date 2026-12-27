@@ -15,6 +15,8 @@ pub struct Line {
     pub in_async: bool,
     /// Inside `quote!` or `macro_rules!`: code that is written into other projects.
     pub in_macro: bool,
+    /// Below `#[cfg(any())]` or another condition that is never true.
+    pub is_off: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -27,10 +29,30 @@ enum State {
 }
 
 pub fn scan(source: &str) -> Vec<Line> {
+    // Some editors on Windows put an invisible mark at the start of a file.
+    let source = source.trim_start_matches('\u{feff}');
     let mut lines = split(source);
-    mark_regions(&mut lines);
+    mark_regions(&mut lines, source);
     mark_macros(&mut lines);
     lines
+}
+
+/// `#[test]` and its relatives. `#[case]` is one more run of an rstest.
+const TEST_ATTRIBUTES: &[&str] = &[
+    "#[test]",
+    "::test]",
+    "::test(",
+    "_test]",
+    "_test(",
+    "#[rstest",
+    "#[test_case",
+    "#[case",
+    "#[quickcheck]",
+    "#[proptest",
+];
+
+pub fn is_test_marker(code: &str) -> bool {
+    code.trim_start().starts_with("#[") && TEST_ATTRIBUTES.iter().any(|m| code.contains(m))
 }
 
 const WRITES_CODE: &[&str] = &[
@@ -84,6 +106,10 @@ fn split(source: &str) -> Vec<Line> {
     let mut lines = vec![Line::default()];
     let mut state = State::Code;
     let mut i = 0;
+    // `#!/usr/bin/env ...` is for the shell. `#![...]` is Rust.
+    if source.starts_with("#!") && !source[2..].trim_start().starts_with('[') {
+        i = chars.iter().take_while(|c| **c != '\n').count();
+    }
 
     while i < chars.len() {
         let c = chars[i];
@@ -202,6 +228,7 @@ enum Region {
     Test,
     Async,
     Sync,
+    Off,
 }
 
 /// What starts a thread or a place where blocking is allowed. A task takes a future,
@@ -214,58 +241,93 @@ const MAY_BLOCK: &[&str] = &[
     "spawn(|",
 ];
 
-fn mark_regions(lines: &mut [Line]) {
-    let mut depth = 0usize;
-    let mut open: Vec<(Region, usize)> = Vec::new();
-    let mut pending: Vec<Region> = Vec::new();
+/// Something that begins at the next `{`: a test, an async block and so on.
+struct Pending {
+    region: Region,
+    /// How many `(` and `[` were open around it.
+    level: usize,
+    /// A comma ends the attribute of a field or an enum variant, but not of a function.
+    is_item: bool,
+}
 
-    for line in lines.iter_mut() {
+const ITEMS: &[&str] = &[
+    "fn ", "mod ", "impl ", "impl<", "struct ", "enum ", "trait ", "union ",
+];
+
+fn mark_regions(lines: &mut [Line], source: &str) {
+    let mut depth = 0usize;
+    let mut level = 0usize;
+    let mut open: Vec<(Region, usize)> = Vec::new();
+    let mut pending: Vec<Pending> = Vec::new();
+    let is = |open: &[(Region, usize)], region| open.iter().any(|(r, _)| *r == region);
+
+    for (line, raw) in lines.iter_mut().zip(source.split('\n')) {
         let code = line.code.clone();
-        let mut test = open.iter().any(|(r, _)| *r == Region::Test);
+        let waits = |pending: &[Pending], region| pending.iter().any(|p| p.region == region);
+        // `mod x;` below `#[cfg(test)]` belongs to it, although the `;` ends it.
+        let mut test = is(&open, Region::Test) || waits(&pending, Region::Test);
+        let mut off = is(&open, Region::Off) || waits(&pending, Region::Off);
         let mut in_async = is_async(&open);
 
+        if let Some(region) = condition(&code, raw) {
+            if code.trim_start().starts_with("#![") {
+                open.push((region, depth));
+            } else {
+                pending.push(Pending {
+                    region,
+                    level,
+                    is_item: false,
+                });
+            }
+        }
         let bytes = code.as_bytes();
         for i in 0..bytes.len() {
             let Some(rest) = code.get(i..) else { continue };
             let starts_word = i == 0 || !is_word(char::from(bytes[i - 1]));
             if starts_word {
-                if rest.starts_with("cfg(test)")
-                    || rest.starts_with("cfg(all(test")
-                    || (rest.starts_with("test]") || rest.starts_with("test("))
-                        && code.trim_start().starts_with("#[")
-                {
-                    pending.push(Region::Test);
-                } else if rest.starts_with("async fn")
-                    || rest.starts_with("async move")
-                    || rest.starts_with("async {")
-                    || rest.starts_with("async |")
-                {
-                    pending.push(Region::Async);
-                } else if MAY_BLOCK.iter().any(|call| rest.starts_with(call))
+                let begins = |words: &[&str]| words.iter().any(|word| rest.starts_with(word));
+                if begins(ITEMS) {
+                    pending.iter_mut().for_each(|p| p.is_item = true);
+                }
+                let region = if begins(&["async fn", "async move", "async {", "async |"]) {
+                    Some(Region::Async)
+                } else if begins(MAY_BLOCK)
                     || (rest.starts_with("fn ") && !code[..i].contains("async"))
                 {
-                    pending.push(Region::Sync);
-                }
+                    Some(Region::Sync)
+                } else {
+                    None
+                };
+                pending.extend(region.map(|region| Pending {
+                    region,
+                    level,
+                    is_item: true,
+                }));
             }
             match bytes[i] {
+                b'(' | b'[' => level += 1,
+                b')' | b']' => level = level.saturating_sub(1),
                 b'{' => {
                     depth += 1;
-                    for region in pending.drain(..) {
-                        open.push((region, depth));
-                    }
-                    test |= open.iter().any(|(r, _)| *r == Region::Test);
+                    open.extend(pending.drain(..).map(|p| (p.region, depth)));
+                    test |= is(&open, Region::Test);
+                    off |= is(&open, Region::Off);
                     in_async |= is_async(&open);
                 }
                 b'}' => {
                     open.retain(|(_, d)| *d < depth);
                     depth = depth.saturating_sub(1);
+                    pending.clear();
                 }
-                // `#[cfg(test)] use foo;` or a trait method without a body.
-                b';' => pending.clear(),
+                // `#[cfg(test)] use foo;` or a trait method without a body. The one in
+                // `[u8; 3]` ends nothing.
+                b';' => pending.retain(|p| p.level < level),
+                b',' => pending.retain(|p| p.is_item || p.level < level),
                 _ => {}
             }
         }
-        line.in_test = test || pending.contains(&Region::Test);
+        line.in_test = test || waits(&pending, Region::Test) || is(&open, Region::Test);
+        line.is_off = off || waits(&pending, Region::Off) || is(&open, Region::Off);
         line.in_async = in_async && !MAY_BLOCK.iter().any(|call| code.contains(call));
     }
 }
@@ -273,8 +335,96 @@ fn mark_regions(lines: &mut [Line]) {
 fn is_async(open: &[(Region, usize)]) -> bool {
     open.iter()
         .rev()
-        .find(|(r, _)| *r != Region::Test)
+        .find(|(r, _)| matches!(r, Region::Async | Region::Sync))
         .is_some_and(|(r, _)| *r == Region::Async)
+}
+
+/// What an attribute says about the code below it.
+fn condition(code: &str, raw: &str) -> Option<Region> {
+    if !code.trim_start().starts_with('#') {
+        return None;
+    }
+    let is_test = is_test_marker(code) || code.contains("#[bench]");
+    for (at, _) in code.match_indices("cfg(") {
+        let of = inside(&code[at + 4..]);
+        if holds(of, is_test) == Some(false) {
+            return Some(Region::Off);
+        }
+        let needs_test = of == "test" || of.starts_with("all(test");
+        // Helpers that other crates may use in their tests.
+        let helpers = of.starts_with("any(test,")
+            && raw.contains('"')
+            && raw.split('"').skip(1).step_by(2).all(|feature| {
+                feature.contains("test") || feature.contains("mock") || feature.contains("bench")
+            });
+        if needs_test || helpers {
+            return Some(Region::Test);
+        }
+    }
+    is_test.then_some(Region::Test)
+}
+
+/// The text up to the bracket that closes it.
+pub fn inside(text: &str) -> &str {
+    let mut depth = 0usize;
+    for (at, c) in text.char_indices() {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' if depth == 0 => return &text[..at],
+            ')' | ']' | '}' => depth -= 1,
+            _ => {}
+        }
+    }
+    text
+}
+
+/// Splits at the commas that are not inside of brackets.
+pub fn arguments(text: &str) -> Vec<&str> {
+    let (mut depth, mut start) = (0usize, 0);
+    let mut parts = Vec::new();
+    for (at, c) in text.char_indices() {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                parts.push(text[start..at].trim());
+                start = at + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(text[start..].trim());
+    parts.retain(|part| !part.is_empty());
+    parts
+}
+
+/// Is a `cfg` condition always true, or never? None when it depends on the build.
+pub fn holds(condition: &str, in_test: bool) -> Option<bool> {
+    let condition = condition.trim();
+    let list = |name: &str| {
+        let rest = condition.strip_prefix(name)?.trim_start();
+        Some(arguments(inside(rest.strip_prefix('(')?)))
+    };
+    let of = |parts: Vec<&str>, stops: bool| {
+        let known: Vec<_> = parts.iter().map(|part| holds(part, in_test)).collect();
+        if known.contains(&Some(stops)) {
+            Some(stops)
+        } else if known.contains(&None) {
+            None
+        } else {
+            Some(!stops)
+        }
+    };
+    match condition {
+        "true" | "TRUE" => Some(true),
+        "false" | "FALSE" => Some(false),
+        "test" if in_test => Some(true),
+        _ => list("all")
+            .map(|parts| of(parts, false))
+            .or_else(|| list("any").map(|parts| of(parts, true)))
+            .or_else(|| list("not").map(|parts| Some(!holds(parts.first()?, in_test)?)))
+            .flatten(),
+    }
 }
 
 #[cfg(test)]
@@ -338,5 +488,81 @@ mod tests {
         assert_eq!(marked(src), all);
         let src = "macro_rules! m {\n  () => {\n    x\n  };\n}\nfn a() {}";
         assert_eq!(marked(src), [true, true, true, true, true, false]);
+    }
+
+    /// The lines that are marked, counted from 1.
+    fn marked(source: &str, mark: fn(&Line) -> bool) -> Vec<usize> {
+        let lines = scan(source);
+        let at = lines.iter().enumerate().filter(|(_, line)| mark(line));
+        at.map(|(i, _)| i + 1).collect()
+    }
+
+    #[test]
+    fn hard_text_does_not_hide_the_code_behind_it() {
+        for (source, code) in [
+            ("r####\"a\"### // \"#### ; x", "\"\" ; x"),
+            ("br##\"a\"# \"## x", "\"\" x"),
+            ("c\"y\\\"z\" x", "c\"\" x"),
+            ("/* a /* \" */ ' */ x /**/ y /***/ z", " x  y  z"),
+            ("b'\"' x b'\\'' y", "b' ' x b' ' y"),
+            ("&'r#static str = r#type", "&'r#static str = r#type"),
+            ("\u{feff}#[test]", "#[test]"),
+            ("#!/bin/env run \"it's // /*\nx", "|x"),
+            ("#![allow(a)]\nx", "#![allow(a)]|x"),
+            ("\"a\\\r\n  b\" x\r\ny", "\"|\" x\r|y"),
+        ] {
+            let lines = scan(source);
+            let codes: Vec<&str> = lines.iter().map(|l| l.code.as_str()).collect();
+            assert_eq!(codes.join("|"), code, "{source}");
+        }
+    }
+
+    #[test]
+    fn a_mark_on_a_field_ends_with_the_field() {
+        let source = "struct A {\n  #[cfg(test)]\n  calls: Vec<u32>,\n  b: u32,\n}\nimpl A {\n  x\n}\nenum B {\n  #[cfg(test)]\n  C\n}\nfn d() {\n  y\n}";
+        // The `}` in line 12 does not matter, the function below it does.
+        assert_eq!(marked(source, |l| l.in_test), [2, 3, 10, 11, 12]);
+        let source =
+            "#[cfg(test)]\nfn a<T, U>(t: T, u: [U; 3]) {\n  x\n}\nasync fn b(c: [u8; 3]) {\n  y\n}";
+        assert_eq!(marked(source, |l| l.in_test), [1, 2, 3, 4]);
+        assert_eq!(marked(source, |l| l.in_async), [5, 6, 7]);
+    }
+
+    #[test]
+    fn a_file_or_a_module_can_be_for_tests() {
+        let whole = "#![cfg(test)]\nfn a() {}\nfn b() {\n  x\n}";
+        assert_eq!(marked(whole, |l| l.in_test), [1, 2, 3, 4, 5]);
+        assert_eq!(
+            marked("#[cfg(test)]\nmod a;\nmod b;", |l| l.in_test),
+            [1, 2]
+        );
+        let helpers = "#[cfg(any(test, feature = \"test-utils\"))]\nfn a() {}\n#[cfg(any(test, feature = \"std\"))]\nfn b() {}";
+        assert_eq!(marked(helpers, |l| l.in_test), [1, 2]);
+        let macros = "#[wasm_bindgen_test]\nfn a() {}\nfn b() {}\n#[bench]\nfn c() {}";
+        assert_eq!(marked(macros, |l| l.in_test), [1, 2, 4, 5]);
+    }
+
+    #[test]
+    fn knows_conditions_that_are_never_true() {
+        for never in [
+            "any()",
+            "false",
+            "FALSE",
+            "not(all())",
+            "all(test, any())",
+            "any(any(), false)",
+        ] {
+            assert_eq!(holds(never, false), Some(false), "{never}");
+        }
+        for open in ["unix", "not(windows)", "any(any(), unix)", "feature = \"\""] {
+            assert_eq!(holds(open, false), None, "{open}");
+        }
+        assert_eq!(holds("all()", false), Some(true));
+        assert_eq!(holds("not(test)", false), None);
+        assert_eq!(holds("not(test)", true), Some(false));
+
+        let source = "#[cfg(any())]\nmod a {\n  x\n}\nfn b() {}\n#[test]\n#[cfg(FALSE)]\nfn c() {}\nfn d() {}";
+        assert_eq!(marked(source, |l| l.is_off), [1, 2, 3, 4, 7, 8]);
+        assert_eq!(marked("#![cfg(any())]\nx\ny", |l| l.is_off), [1, 2, 3]);
     }
 }
