@@ -24,6 +24,8 @@ pub struct Log {
     pub stderr: String,
     /// The name of each program, and where its part of `stdout` begins.
     programs: Vec<(String, usize)>,
+    /// Cargo has ended, but a process that a test has started still holds the output open.
+    left_behind: bool,
 }
 
 /// Runs to the end, or until the tests print nothing for `limit`. Compiling may
@@ -65,6 +67,7 @@ pub fn run(mut command: Command, limit: Duration) -> Result<(End, Log), String> 
         if let Some((_, since)) = end {
             // A process that a test has left behind can keep the pipe open for ever.
             if quiet || Instant::elapsed(&since) > 5 * REST {
+                tape.left_behind = true;
                 break;
             }
             continue;
@@ -100,6 +103,7 @@ struct Tape {
     last_sign: Option<Instant>,
     /// Documentation is being compiled, and `stdout` had this length when that began.
     docs: Option<usize>,
+    left_behind: bool,
 }
 
 impl Tape {
@@ -152,6 +156,7 @@ impl Tape {
             stdout,
             stderr: String::from_utf8_lossy(&self.stderr).into_owned(),
             programs,
+            left_behind: self.left_behind,
         }
     }
 }
@@ -192,6 +197,7 @@ impl Log {
         let mut open: Vec<Start> = Vec::new();
         let mut begun = vec![0; parts.len()];
         for (part, (_, text)) in parts.iter().enumerate() {
+            let mut has_result = false;
             for line in text.lines() {
                 if let Some(tests) = start(line) {
                     begun[part] += 1;
@@ -199,8 +205,10 @@ impl Log {
                         tests,
                         part,
                         overtaken: false,
+                        late: self.left_behind && has_result,
                     });
                 } else if is_result(line) {
+                    has_result = true;
                     let words = ["passed", "failed", "ignored", "measured"];
                     let sum: usize = words.iter().map(|word| number(line, word)).sum();
                     let same = open.iter().rposition(|start| start.tests == sum);
@@ -216,8 +224,11 @@ impl Log {
                 }
             }
         }
-        // A process that the program before has left behind can print late.
-        open.retain(|start| !start.overtaken || start.part == 0 || begun[start.part - 1] == 0);
+        // A process that this program, or the one before, has left behind can print late.
+        open.retain(|start| {
+            let before = start.part.checked_sub(1).map_or(0, |part| begun[part]);
+            !start.late && (!start.overtaken || before == 0)
+        });
         let mut names: Vec<&str> = open.iter().map(|start| parts[start.part].0).collect();
         names.dedup();
         names
@@ -321,6 +332,8 @@ struct Start {
     part: usize,
     /// Another one began later in the same part, and ended.
     overtaken: bool,
+    /// It began after a result, while a process that was left behind could still print.
+    late: bool,
 }
 
 fn forward(
@@ -458,6 +471,26 @@ mod tests {
         ] {
             assert!(log(parts).unfinished().is_empty(), "{parts:?}");
         }
+    }
+
+    #[test]
+    fn a_process_that_was_left_behind_can_print_after_the_result() {
+        let outer = (true, "running 2 tests\n");
+        let ends = (true, "test result: ok. 2 passed;\n");
+        let inner = (true, "running 1 test\n");
+        let unfinished = |parts: &[(bool, &str)], left_behind| {
+            let found = Log {
+                left_behind,
+                ..log(parts)
+            };
+            found.unfinished().len()
+        };
+        let late = [LIB, GOOD, FILE, outer, ends, inner];
+        assert_eq!(unfinished(&late, true), 0);
+        // With nobody there who could have printed it, tests are missing.
+        assert_eq!(unfinished(&late, false), 1);
+        // It does not excuse a program that has no result of its own.
+        assert_eq!(unfinished(&[LIB, GOOD, FILE, outer], true), 1);
     }
 
     #[test]
