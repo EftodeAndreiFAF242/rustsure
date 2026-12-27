@@ -29,7 +29,7 @@ Run it from the user's project. Below it is written as `rustsure`. The first run
 | `rustsure api <crate> <name>` | Before you call something you are not certain about. Shows the real signature in the version this project uses, and marks deprecated items |
 | `rustsure check --fast` | After each small piece: compile errors grouped by cause, new lints, shortcuts |
 | `rustsure check` | To run the tests, and before you say it is done. Unlike `cargo test`, it stops a test that hangs and names it |
-| `rustsure original` | In a port from Python or TypeScript, before you write the bodies: calls the old functions, also with unusual input, and turns the real answers into Rust tests |
+| `rustsure original` | In a port from Python, TypeScript or JavaScript, before you write the bodies: calls the old functions, also with unusual input, and turns the real answers into Rust tests |
 | `rustsure check --base main` | When the work is already committed |
 
 If the skill folder is read-only, set `CARGO_TARGET_DIR` to a temp folder for this command. If the project's `.cargo/config.toml` sets a build target, add `--target` with the host triple before `--`. If the tool cannot run at all, run `cargo fmt --check`, `cargo clippy --all-targets` and `cargo test` yourself.
