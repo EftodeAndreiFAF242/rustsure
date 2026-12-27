@@ -26,10 +26,10 @@ Run it from the user's project. Below it is written as `rustsure`. The first run
 | Command | Use it |
 |---|---|
 | `rustsure scan` | First, in an existing project: crates, versions, which guide to read and what goes wrong most often in this kind of work |
-| `rustsure api <crate> <name>` | Before you call something you are not certain about. Shows the real signature in the version this project uses, and marks deprecated items |
+| `rustsure api <crate> <name>` | Before you call something you are not certain about. `<name>` can also be `Type::method`. Shows the real signature, the path to import and a missing feature, in the version this project uses, and marks deprecated items |
 | `rustsure check --fast` | After each small piece: compile errors grouped by cause, new lints, shortcuts |
 | `rustsure check` | To run the tests, and before you say it is done. Unlike `cargo test`, it stops a test that hangs and names it |
-| `rustsure original` | In a port from Python or TypeScript, before you write the bodies: calls the old functions, also with unusual input, and turns the real answers into Rust tests |
+| `rustsure original` | In a port from Python, TypeScript or JavaScript, before you write the bodies: calls the old functions, also with unusual input, and turns the real answers into Rust tests |
 | `rustsure check --base main` | When the work is already committed |
 
 If the skill folder is read-only, set `CARGO_TARGET_DIR` to a temp folder for this command. If the project's `.cargo/config.toml` sets a build target, add `--target` with the host triple before `--`. If the tool cannot run at all, run `cargo fmt --check`, `cargo clippy --all-targets` and `cargo test` yourself.
@@ -52,7 +52,11 @@ Open the one that fits before you write code. One is usually enough.
 | What to test and with which tool | `references/testing.md` |
 | It is too slow | `references/performance.md` |
 
-The starters compile, pass their tests and use current crate versions. For a new project, copy one and rename it; that is faster and safer than writing `Cargo.toml` from memory.
+The starters compile, pass their tests and use current crate versions. For a new project, copy one; that is faster and safer than writing `Cargo.toml` from memory. Then:
+
+1. Replace its name everywhere in `Cargo.toml`, `src/` and `tests/`: `axum-service` and, in code, `axum_service` (or `cli-app` and `cli_app`).
+2. Inside of a workspace, delete the empty `[workspace]` at the end of `Cargo.toml`.
+3. Run `cargo fmt` and `cargo test`.
 
 ## How to work
 

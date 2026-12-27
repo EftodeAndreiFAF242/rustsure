@@ -70,19 +70,38 @@ pub fn how_to_call(root: &Path) -> String {
     }
 }
 
-/// Replaces the block from an earlier run, or adds it at the end.
+/// Replaces the block from an earlier run, or adds it at the end. All other text stays
+/// as it is, to the last space.
 fn put(old: &str, block: &str) -> Result<String, String> {
-    let (start, end) = (old.find(START), old.find(END));
-    match (start, end) {
-        (Some(a), Some(b)) if a < b => {
-            let rest = old[b + END.len()..].trim_start_matches(['\r', '\n']);
-            let gap = if rest.is_empty() { "" } else { "\n" };
-            Ok(format!("{}{block}{gap}{rest}", &old[..a]))
+    let line = if old.contains("\r\n") { "\r\n" } else { "\n" };
+    let block = block.replace('\n', line);
+    // A marker stands alone on its line. In a sentence it is only mentioned.
+    let (mut starts, mut ends) = (Vec::new(), Vec::new());
+    let mut at = 0;
+    for text in old.split_inclusive('\n') {
+        if text.trim() == START {
+            starts.push(at);
         }
-        (None, None) if old.trim().is_empty() => Ok(block.into()),
-        (None, None) => Ok(format!("{}\n\n{block}", old.trim_end())),
+        at += text.len();
+        if text.trim() == END {
+            ends.push(at);
+        }
+    }
+    match (starts.as_slice(), ends.as_slice()) {
+        ([start], [end]) if start < end => {
+            Ok(format!("{}{block}{}", &old[..*start], &old[*end..]))
+        }
+        ([], []) if old.trim().is_empty() => Ok(block),
+        ([], []) => {
+            let last = if old.ends_with('\n') { "" } else { line };
+            let empty = old.ends_with("\n\n") || old.ends_with("\n\r\n");
+            let gap = if empty { "" } else { line };
+            Ok(format!("{old}{last}{gap}{block}"))
+        }
         _ => Err(format!(
-            "AGENTS.md has only one of `{START}` and `{END}`; remove it and run init again"
+            "AGENTS.md needs one line `{START}` and after it one line `{END}`, but it has {} and {}. Delete these lines and what is between them, then run init again",
+            starts.len(),
+            ends.len()
         )),
     }
 }
@@ -105,5 +124,24 @@ mod tests {
     #[test]
     fn a_broken_block_is_not_guessed() {
         assert!(put("<!-- rustsure:start -->\ntext", &block("x")).is_err());
+        let one = block("x");
+        assert!(put(&format!("{one}mine\n{one}"), &one).is_err());
+    }
+
+    #[test]
+    fn keeps_every_byte_of_the_other_text() {
+        let steps = block("one");
+        // Without a last newline, with Windows lines, with spaces at the end.
+        for (old, line) in [("a", "\n"), ("a  \r\n\r\nb\r\n", "\r\n"), ("a\n\n\n", "\n")] {
+            let new = put(old, &steps).unwrap();
+            assert!(new.starts_with(old), "{new:?}");
+            assert_eq!(new.matches('\n').count(), new.matches(line).count());
+            assert_eq!(put(&new, &steps).unwrap(), new);
+            let more = format!("{new}more{line}");
+            assert_eq!(put(&more, &steps).unwrap(), more);
+        }
+        let named =
+            "Between `<!-- rustsure:start -->` and `<!-- rustsure:end -->` are the steps.\n";
+        assert!(put(named, &steps).unwrap().starts_with(named));
     }
 }
