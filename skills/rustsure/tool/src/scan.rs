@@ -220,11 +220,14 @@ pub fn run(root: &Path) -> Result<(), String> {
     );
     let mut tools = vec!["nextest", "miri", "deny", "audit"];
     tools.retain(|tool| {
-        Command::new("cargo")
-            .args([tool, "--version"])
-            .current_dir(root)
-            .output()
-            .is_ok_and(|o| o.status.success())
+        let works = |cargo: &mut Command| {
+            let out = cargo.args([tool, "--version"]).output();
+            out.is_ok_and(|o| o.status.success())
+        };
+        // Only the toolchain of the project may have it, and this is no reason to download that.
+        let own =
+            |cargo: &mut Command| works(cargo.current_dir(root).env("RUSTUP_AUTO_INSTALL", "0"));
+        works(&mut api::any_cargo()) || own(&mut Command::new("cargo"))
     });
     if tools.is_empty() {
         tools.push("none");

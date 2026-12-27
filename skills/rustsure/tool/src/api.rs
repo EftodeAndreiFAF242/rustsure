@@ -39,17 +39,47 @@ pub struct Package {
 }
 
 pub fn metadata(root: &Path, extra: &[&str]) -> Result<Json, String> {
-    let out = Command::new("cargo")
-        .args(["metadata", "--format-version", "1"])
-        .args(extra)
-        .current_dir(root)
-        .output()
-        .map_err(|e| format!("could not run cargo: {e}"))?;
+    let run = |cargo: &mut Command| {
+        let cargo = cargo
+            .args(["metadata", "--format-version", "1"])
+            .args(extra);
+        cargo
+            .output()
+            .map_err(|e| format!("could not run cargo: {e}"))
+    };
+    // The dependencies belong to the toolchain of the project. To describe the project
+    // itself any cargo will do, and it must not first download one.
+    let mut out = None;
+    if extra.contains(&"--no-deps") {
+        out =
+            manifest(root).and_then(|file| run(any_cargo().arg("--manifest-path").arg(file)).ok());
+    }
+    let out = match out.filter(|out| out.status.success()) {
+        Some(out) => out,
+        None => run(Command::new("cargo").current_dir(root))?,
+    };
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
     Json::parse(&String::from_utf8_lossy(&out.stdout))
         .ok_or_else(|| "cargo metadata returned something that is not JSON".into())
+}
+
+/// Cargo from a folder outside of the project: rustup takes the default toolchain there,
+/// whatever the `rust-toolchain.toml` of the project says.
+pub fn any_cargo() -> Command {
+    let mut cargo = Command::new("cargo");
+    cargo.current_dir(std::env::temp_dir());
+    cargo
+}
+
+fn manifest(dir: &Path) -> Option<PathBuf> {
+    let dir = dir.canonicalize().ok()?;
+    // Windows answers with `\\?\C:\...`, and cargo would repeat that in every path.
+    let text = dir.to_str()?;
+    let dir = Path::new(text.strip_prefix(r"\\?\").unwrap_or(text));
+    let mut files = dir.ancestors().map(|folder| folder.join("Cargo.toml"));
+    files.find(|file| file.is_file())
 }
 
 fn packages(meta: &Json) -> Vec<Package> {

@@ -34,6 +34,8 @@ impl Project {
             .args(args)
             .current_dir(&self.0)
             .env("CARGO_NET_OFFLINE", "true")
+            // A test must not install a toolchain.
+            .env("RUSTUP_AUTO_INSTALL", "0")
             .output()
             .unwrap();
         let text = String::from_utf8_lossy(&out.stdout).into_owned()
@@ -47,6 +49,19 @@ impl Drop for Project {
         // rustsure: ok the system cleans its temp folder if this fails
         let _ = std::fs::remove_dir_all(Path::new(&self.0));
     }
+}
+
+#[test]
+fn scan_does_not_need_the_toolchain_of_the_project() {
+    let p = Project::new("");
+    p.write("rust-toolchain.toml", "[toolchain]\nchannel = \"1.2.3\"\n");
+    let (code, text) = p.run(&["scan"]);
+    assert!(
+        code == 0 && text.contains("demo 0.1.0  edition 2021"),
+        "{text}"
+    );
+    let (code, text) = p.run(&["init"]);
+    assert!(code == 0 && p.0.join("AGENTS.md").is_file(), "{text}");
 }
 
 #[test]
