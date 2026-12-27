@@ -65,7 +65,7 @@ fn manifest_above(dir: &Path) -> Result<PathBuf, String> {
                     n => format!("are {}", counted(n, "project")),
                 }
             ),
-            None => String::new(),
+            None => ". For a new project, run `cargo init` first".into(),
         };
         format!("no Cargo.toml in `{}` or above it{advice}", dir.display())
     })

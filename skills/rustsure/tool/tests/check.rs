@@ -828,6 +828,8 @@ fn a_folder_without_a_project_gets_advice() {
     }
     let advice = ["unknown option `--all-features`", "check -- --all-features"];
     expect(p.run(&["check", "--all-features"]), 3, &advice);
+    std::fs::remove_file(p.0.join("backend/Cargo.toml")).unwrap();
+    expect(p.run(&["scan"]), 3, &["no Cargo.toml in", "`cargo init`"]);
 }
 
 #[test]
