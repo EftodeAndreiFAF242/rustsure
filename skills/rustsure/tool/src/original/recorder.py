@@ -3,7 +3,6 @@
 show(name, function, arguments...) calls it, and at the end also with similar input
 that often goes wrong. once(...) calls it only once, for things that remember calls.
 """
-import _thread
 import ast
 import asyncio
 import atexit
@@ -182,10 +181,8 @@ def limited(call, seconds):
         late.append(True)
         if hasattr(signal, "pthread_kill"):
             signal.pthread_kill(threading.main_thread().ident, signal.SIGINT)
-        elif hasattr(signal, "raise_signal"):
-            signal.raise_signal(signal.SIGINT)
         else:
-            _thread.interrupt_main()
+            signal.raise_signal(signal.SIGINT)
 
     signal.signal(signal.SIGINT, signal.default_int_handler)  # the original may have its own
     timer = threading.Timer(seconds, stop)
