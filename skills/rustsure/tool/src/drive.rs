@@ -356,10 +356,58 @@ pub fn wait(child: &mut Child, limit: Duration) -> Result<Option<ExitStatus>, St
     if cfg!(windows) {
         check::kill_tree(child); // npm programs run inside a shell
     } else {
-        child.kill().map_err(|e| e.to_string())?;
+        // A process group of its own would be simpler, but then Ctrl+C in the terminal
+        // would end only this program, and the agent would go on.
+        let ids = with_children(child.id(), &processes());
+        let ids = ids.iter().map(u32::to_string);
+        let mut kill = Command::new("sh");
+        kill.args(["-c", "kill -9 \"$@\"", "sh"]).args(ids);
+        if !kill.output().is_ok_and(|out| out.status.success()) {
+            child.kill().map_err(|e| e.to_string())?;
+        }
     }
     child.wait().map_err(|e| e.to_string())?;
     Ok(None)
+}
+
+/// Every process on Linux or macOS, and the one that started it.
+fn processes() -> Vec<(u32, u32)> {
+    // A small container has no `ps`, but there `/proc` says the same: `12 (name) S 1 ...`
+    let folders = std::fs::read_dir("/proc").into_iter().flatten().flatten();
+    let lines = folders.filter_map(|f| std::fs::read_to_string(f.path().join("stat")).ok());
+    let mut text: String = lines
+        .filter_map(|line| {
+            let (id, _) = line.split_once(' ')?;
+            let parent = line.rsplit_once(')')?.1.split_whitespace().nth(1)?;
+            Some(format!("{id} {parent}\n"))
+        })
+        .collect();
+    if text.is_empty() {
+        let out = Command::new("ps")
+            .args(["-A", "-o", "pid=", "-o", "ppid="])
+            .output();
+        text = out.map_or_else(
+            |_| String::new(),
+            |out| String::from_utf8_lossy(&out.stdout).into_owned(),
+        );
+    }
+    let pair = |line: &str| {
+        let (id, parent) = line.trim().split_once(' ')?;
+        Some((id.parse().ok()?, parent.trim().parse().ok()?))
+    };
+    text.lines().filter_map(pair).collect()
+}
+
+/// This process, its children, their children, and so on.
+fn with_children(id: u32, all: &[(u32, u32)]) -> Vec<u32> {
+    let mut found = vec![id];
+    let mut next = 0;
+    while let Some(parent) = found.get(next).copied() {
+        let children = all.iter().filter(|(id, of)| *of == parent && *id != parent);
+        found.extend(children.map(|(id, _)| id));
+        next += 1;
+    }
+    found
 }
 
 /// The file of a program. Windows finds only `.exe` files by their short name, but npm
@@ -437,6 +485,34 @@ mod tests {
         assert!(fits(Path::new("agent.exe"), "two\nlines") && fits(Path::new("agent"), ""));
         assert_eq!(fits(Path::new("a.CMD"), "two\nlines"), !cfg!(windows));
         assert!(!fits(Path::new("agent"), &"long ".repeat(30_000)));
+    }
+
+    #[test]
+    fn an_agent_that_takes_too_long_ends_with_all_its_children() {
+        let all = [(1, 0), (5, 1), (6, 5), (7, 1), (8, 6), (9, 5)];
+        assert_eq!(with_children(5, &all), [5, 6, 9, 8]);
+
+        let beat = std::env::temp_dir().join(format!("rustsure-beat-{}", std::process::id()));
+        // A shell in a shell, and that one writes a sign of life again and again.
+        let mut command = if cfg!(windows) {
+            let mut command = Command::new("cmd");
+            command.args(["/C", "cmd /C ping -n 60 127.0.0.1"]);
+            command
+        } else {
+            let mut command = Command::new("sh");
+            let inner = "while :; do echo x; sleep 0.2; done";
+            command.args(["-c", &format!("sh -c '{inner}'; true")]);
+            command
+        };
+        let file = std::fs::File::create(&beat).unwrap();
+        let mut child = command.stdout(file).spawn().unwrap();
+        assert_eq!(wait(&mut child, Duration::from_secs(2)), Ok(None));
+        let size = || std::fs::metadata(&beat).unwrap().len();
+        let before = size();
+        assert!(before > 0);
+        std::thread::sleep(Duration::from_secs(3));
+        assert_eq!(size(), before, "something still runs");
+        std::fs::remove_file(&beat).unwrap();
     }
 
     #[test]
