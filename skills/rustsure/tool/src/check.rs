@@ -2,6 +2,7 @@
 //! enough for an agent to read in full.
 
 use crate::audit::{self, counted, Level};
+use crate::format::{self, Found};
 use crate::git::{self, Diff};
 use crate::github::{self, Mark};
 use crate::json::Json;
@@ -30,6 +31,7 @@ const MAX_GROUPS: usize = 6;
 const MAX_RENDERED_LINES: usize = 24;
 const MAX_FAILED_TESTS: usize = 5;
 const MAX_WARNINGS: usize = 15;
+const MAX_FILES: usize = 8;
 
 /// Lints that catch what agents get wrong and default clippy lets through. They
 /// are reported on changed lines only, so old code stays quiet.
@@ -99,7 +101,7 @@ fn stages(root: &Path, options: &Options, marks: &mut Vec<Mark>) -> Result<Verdi
 
     let mut failed = false;
     if !options.fast {
-        failed |= !format_stage(root)?;
+        failed |= !format_stage(root, options, &diff)?;
     }
     let compiles = match lint_stage(root, options, &diff, marks)? {
         Lint::Clean => true,
@@ -167,24 +169,40 @@ fn rustc_version(root: &Path) -> String {
         .unwrap_or_else(|| "rustc not found".into())
 }
 
-fn format_stage(root: &Path) -> Result<bool, String> {
-    let out = Command::new("cargo")
-        .args(["fmt", "--all", "--check", "--", "-l"])
-        .current_dir(root)
-        .output()
-        .map_err(|e| format!("could not run cargo fmt: {e}"))?;
-    if out.status.success() {
-        println!("  ok    fmt");
-        return Ok(true);
+fn format_stage(root: &Path, options: &Options, diff: &Diff) -> Result<bool, String> {
+    let ignored = |old: usize| match old {
+        0 => String::new(),
+        _ => format!(
+            " ({} not formatted before, ignored)",
+            counted(old, "old file")
+        ),
+    };
+    match format::look(root, options.base.as_deref(), diff)? {
+        Found::Fine(old) => println!("  ok    fmt{}", ignored(old)),
+        Found::Unknown(why) => println!("  skip  fmt     {why}"),
+        Found::Badly { old: 0, .. } => {
+            println!("  FAIL  fmt     run `cargo fmt --all`");
+            return Ok(false);
+        }
+        Found::Badly {
+            files,
+            old,
+            edition,
+        } => {
+            // Formatting everything would bury the change under old code.
+            let more = files.len().saturating_sub(MAX_FILES);
+            let more = if more > 0 {
+                format!(" and {more} more")
+            } else {
+                String::new()
+            };
+            let shown: Vec<&str> = files.iter().take(MAX_FILES).map(String::as_str).collect();
+            println!("  FAIL  fmt     {}{more}{}", shown.join(", "), ignored(old));
+            println!("        `rustfmt --edition {edition} <file>` formats a file and the modules that it declares. `cargo fmt --all` would also change the old ones.");
+            return Ok(false);
+        }
     }
-    let err = String::from_utf8_lossy(&out.stderr);
-    if err.contains("is not installed") {
-        println!("  skip  fmt     rustfmt is not installed (rustup component add rustfmt)");
-        return Ok(true);
-    }
-    println!("  FAIL  fmt     run `cargo fmt --all`");
-    // A file that does not parse shows up again in the lint stage, in full.
-    Ok(false)
+    Ok(true)
 }
 
 enum Lint {

@@ -424,3 +424,66 @@ fn tests_for_another_system_are_unproven() {
     let why = ["cannot run here", "-- --target ", "verdict: UNPROVEN"];
     expect(p.run(&["check"]), 2, &why);
 }
+
+// ---- format ----
+
+const UGLY: &str = "\npub fn ugly( a:u32 )->u32{a}\n";
+
+#[test]
+fn only_new_disorder_is_reported() {
+    let p = Project::new("fmt");
+    for name in ["ugly", "tidy", "more"] {
+        p.write(&format!("src/{name}.rs"), HONEST.trim_start());
+    }
+    p.add(
+        "src/lib.rs",
+        "pub mod more;\npub mod tidy;\npub mod ugly;\n",
+    );
+    p.add("src/ugly.rs", UGLY);
+    p.commit();
+
+    // The whole project does not pass, and neither does a file that was changed.
+    p.add("src/ugly.rs", &HONEST.replace("next", "after"));
+    p.add("src/tidy.rs", &HONEST.replace("next", "after"));
+    let (_, text) = p.run(&["check"]);
+    has(
+        &text,
+        &[
+            "ok    fmt (1 old file not formatted before",
+            "verdict: PASS",
+        ],
+    );
+
+    // `cargo fmt --all` would also change the old file.
+    p.add("src/tidy.rs", UGLY);
+    let (code, text) = p.run(&["check"]);
+    assert_eq!(code, 1, "{text}");
+    has(
+        &text,
+        &[
+            "FAIL  fmt     src/tidy.rs (1 old file",
+            "`rustfmt --edition 2021 <file>`",
+        ],
+    );
+
+    p.git(&["checkout", "-q", "."]);
+    p.write("src/new.rs", UGLY.trim_start());
+    p.add("src/lib.rs", "pub mod new;\n");
+    let (_, text) = p.run(&["check"]);
+    has(&text, &["FAIL  fmt     src/lib.rs, src/new.rs (1 old file"]);
+}
+
+#[test]
+fn code_that_rustfmt_cannot_read_is_not_badly_formatted() {
+    let p = Project::new("generated");
+    // The build script writes this module, so it is not there before the first build.
+    p.write(
+        "build.rs",
+        "fn main() {\n    std::fs::write(\"src/made.rs\", \"\").expect(\"a disk\");\n}\n",
+    );
+    p.write("src/lib.rs", &format!("mod made;\n\n{LIB}"));
+    p.write(".gitignore", "target\nCargo.lock\nsrc/made.rs\n");
+    p.commit();
+    let known = ["skip  fmt     rustfmt cannot read this", "verdict: PASS"];
+    expect(p.run(&["check"]), 0, &known);
+}

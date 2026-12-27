@@ -6,6 +6,7 @@ mod best;
 mod check;
 mod drive;
 mod effects;
+mod format;
 mod git;
 mod github;
 mod golden;
