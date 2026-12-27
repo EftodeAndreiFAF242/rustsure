@@ -247,11 +247,12 @@ fn lint(root: &Path, options: &Options, diff: &Diff) -> Result<Linted, String> {
         .current_dir(root)
         .output()
         .is_ok_and(|o| o.status.success());
-    let run = |more: &[&str]| {
+    let mut args = cargo_args(&options.cargo_args, false);
+    let run = |args: &[String], more: &[&str]| {
         let mut command = Command::new("cargo");
         command
             .arg(if has_clippy { "clippy" } else { "check" })
-            .args(cargo_args(&options.cargo_args, false))
+            .args(args)
             .arg("--message-format=json")
             .args(more)
             .current_dir(root);
@@ -268,15 +269,22 @@ fn lint(root: &Path, options: &Options, diff: &Diff) -> Result<Linted, String> {
             .output()
             .map_err(|e| format!("could not run cargo: {e}"))
     };
-    let mut out = run(&[])?;
+    let mut out = run(&args, &[])?;
     let mut found = diagnostics(&String::from_utf8_lossy(&out.stdout));
+
+    // A small chip has no way to run tests, so only the code itself can be checked.
+    if found.iter().any(|d| is_without_tests(&d.rendered)) {
+        args.retain(|arg| arg != "--all-targets");
+        out = run(&args, &[])?;
+        found = diagnostics(&String::from_utf8_lossy(&out.stdout));
+    }
 
     // `cargo test` does not build the benchmarks, so one that needs a nightly compiler
     // is normal in a project that is fine. Cargo stops at it, so ask for the rest.
     let nightly = |d: &Diagnostic| d.code == "E0554" && !is_new(diff, d);
     let benches = found.iter().filter(|d| nightly(d));
     if benches.filter(|d| d.bench.is_some()).count() > 0 {
-        let rest = run(&["--keep-going"])?;
+        let rest = run(&args, &["--keep-going"])?;
         if !rest.stdout.is_empty() {
             out = rest;
             found = diagnostics(&String::from_utf8_lossy(&out.stdout));
@@ -297,6 +305,11 @@ fn lint(root: &Path, options: &Options, diff: &Diff) -> Result<Linted, String> {
         said: String::from_utf8_lossy(&out.stderr).into_owned() + &without_place,
         found,
     })
+}
+
+/// Does this say that the target has no `test` crate?
+fn is_without_tests(text: &str) -> bool {
+    text.contains("error[E0463]: can't find crate for `test`")
 }
 
 /// What the user wants from cargo, in the form that the command takes. Clippy knows no
@@ -939,7 +952,8 @@ fn test_stage(root: &Path, options: &Options, marks: &mut Vec<Mark>) -> Result<T
         println!("        Something there calls `std::process::exit`. A test has to return, or the others in its file are lost.");
         return Ok(Tests::Failed);
     }
-    if passed + failed == 0 && log.stderr.contains("(never executed)") {
+    let elsewhere = log.stderr.contains("(never executed)") || is_without_tests(&log.stderr);
+    if passed + failed == 0 && elsewhere {
         println!("  none  test    the tests are built for another system, so they cannot run here");
         println!(
             "        To run them on this computer: rustsure check -- --target {}",
@@ -1168,6 +1182,15 @@ mod tests {
             args("--test t -- -p", false),
             "--workspace --all-targets --test t"
         );
+    }
+
+    #[test]
+    fn knows_a_target_without_tests() {
+        let on_a_chip = "error[E0463]: can't find crate for `test`\n\nerror: x\n";
+        assert!(is_without_tests(on_a_chip));
+        assert!(!is_without_tests(
+            "error[E0463]: can't find crate for `tester`"
+        ));
     }
 
     #[test]
