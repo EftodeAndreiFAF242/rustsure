@@ -35,7 +35,13 @@ pub fn look(root: &Path, base: Option<&str>, diff: &Diff) -> Result<Found, Strin
         return Ok(Found::Unknown(advice.into()));
     }
     let names = String::from_utf8_lossy(&out.stdout);
-    let files: Vec<String> = names.lines().filter_map(|l| inside(root, l)).collect();
+    let mut files: Vec<String> = names.lines().filter_map(|l| inside(root, l)).collect();
+    let listed = files.len();
+    // Rustfmt wants a line break in an empty file. Nobody has to care.
+    files.retain(|file| !is_blank(&root.join(file)));
+    if files.is_empty() && listed > 0 {
+        return Ok(Found::Fine(0));
+    }
     if files.is_empty() {
         // Broken code shows up in the lint stage. Here it can also be a module that
         // the build script writes.
@@ -99,6 +105,10 @@ fn packages(root: &Path) -> Result<Vec<(PathBuf, String)>, String> {
         (folder, p.get("edition").str().to_string())
     };
     Ok(packages.map(of).collect())
+}
+
+fn is_blank(file: &Path) -> bool {
+    std::fs::read(file).is_ok_and(|text| text.iter().all(u8::is_ascii_whitespace))
 }
 
 fn old_files(root: &Path, diff: &Diff) -> usize {

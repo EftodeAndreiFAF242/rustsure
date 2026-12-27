@@ -895,3 +895,42 @@ fn fewer_tests_are_accepted_but_not_a_test_that_is_switched_off() {
         &["weaker-tests", "write `// rustsure: ok <reason>` on"],
     );
 }
+
+#[test]
+fn an_empty_file_is_not_badly_formatted() {
+    let p = Project::new("empty");
+    p.write("src/later.rs", "");
+    p.add("src/lib.rs", "\nmod later;\n");
+    expect(p.run(&["check"]), 0, &["ok    fmt"]);
+}
+
+#[cfg(windows)]
+#[test]
+fn a_program_that_still_runs_is_named() {
+    let p = Project::new("running");
+    let main =
+        "fn main() {\n    std::io::stdin().read_line(&mut String::new()).expect(\"input\");\n}\n";
+    p.write("src/main.rs", main);
+    let uses_it =
+        "#[test]\nfn runs() {\n    assert!(!env!(\"CARGO_BIN_EXE_demo\").is_empty());\n}\n";
+    p.write("tests/cli.rs", uses_it);
+    p.commit();
+    expect(p.run(&["check"]), 0, &["2 passed"]);
+
+    let mut program = Command::new(p.0.join("target/debug/demo.exe"));
+    let mut program = program.stdin(Stdio::piped()).spawn().unwrap();
+    p.add("src/main.rs", "// more\n");
+    let result = p.run(&["check"]);
+    program.kill().unwrap();
+    program.wait().unwrap();
+    expect(result, 1, &["`demo.exe` is still running", "Stop it"]);
+}
+
+#[test]
+fn a_limit_of_zero_is_refused() {
+    let p = Project::new("zero");
+    for option in ["--rounds", "--minutes", "--timeout"] {
+        let args = ["drive", "x", option, "0", "--", "git", "--version"];
+        expect(p.run(&args), 3, &[option, "wants at least 1"]);
+    }
+}

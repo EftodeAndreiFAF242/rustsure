@@ -1003,6 +1003,9 @@ fn test_stage(
         // A crash (stack overflow, abort, segfault) leaves no summary behind.
         print_tail(&without_progress(&log.stderr), 20);
     }
+    if let Some(program) = still_running(&log.stderr) {
+        println!("        `{program}` is still running, and Windows does not replace a running program. Stop it and check again.");
+    }
     for block in details.iter().take(MAX_FAILED_TESTS) {
         println!();
         for line in block {
@@ -1217,6 +1220,16 @@ fn doc_test(name: &str) -> Option<(String, usize)> {
     Some((file.replace('\\', "/"), line.parse().ok()?))
 }
 
+/// The program that cargo could not replace. Only the number of the error is the same
+/// in every language of Windows.
+fn still_running(stderr: &str) -> Option<&str> {
+    let (_, rest) = stderr.split_once("failed to remove file `")?;
+    let (file, rest) = rest.split_once('`')?;
+    let is_locked = rest.contains("(os error 5)") || rest.contains("(os error 32)");
+    let name = file.rsplit(['/', '\\']).next()?;
+    (is_locked && name.ends_with(".exe")).then_some(name)
+}
+
 fn print_tail(text: &str, count: usize) {
     let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
     for line in &lines[lines.len().saturating_sub(count)..] {
@@ -1286,6 +1299,16 @@ mod tests {
         };
         let names = [(5, "a_1".to_string()), (7, "b".to_string())];
         assert_eq!(new_tests(&change, source), names);
+    }
+
+    #[test]
+    fn names_the_program_that_has_to_stop() {
+        let said = |file: &str, code: u8| {
+            format!("error: failed to remove file `{file}`\n\nCaused by:\n  Acces refuzat. (os error {code})\n")
+        };
+        assert_eq!(still_running(&said("C:\\x\\a-b.exe", 5)), Some("a-b.exe"));
+        assert_eq!(still_running(&said("C:\\x\\a-b.exe", 2)), None);
+        assert_eq!(still_running(&said("/x/libdemo.rlib", 5)), None);
     }
 
     #[test]
