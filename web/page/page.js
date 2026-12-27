@@ -112,12 +112,14 @@ function annotate(findings) {
   const place = (f) => (f.line ? $("view").children[f.line - 1].offsetTop : Infinity);
   const order = findings.map((f, i) => [place(f), notes[i]]).sort((a, b) => a[0] - b[0]);
   $("notes").replaceChildren(...order.map(([, note]) => note));
+  // Measure all, then move all. In turns, the browser lays out the page once for each note.
+  const heights = order.map(([, note]) => note.offsetHeight);
   let free = 0;
-  for (const [top, note] of order) {
+  order.forEach(([top, note], i) => {
     const y = Math.max(free, Number.isFinite(top) ? top : free);
     note.style.top = `${y}px`;
-    free = y + note.offsetHeight + 14;
-  }
+    free = y + heights[i] + 14;
+  });
   $("notes").style.minHeight = getComputedStyle(notes[0] ?? $("notes")).position === "absolute" ? `${free}px` : "";
 }
 
