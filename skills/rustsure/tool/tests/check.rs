@@ -1,7 +1,7 @@
 //! Projects as people really have them: is the verdict right in each one?
 
 use std::path::PathBuf;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 struct Project(PathBuf);
@@ -679,4 +679,114 @@ fn fix_does_not_break_what_compiles() {
         fixed.starts_with("use std") && !fixed.contains("return 1"),
         "{fixed}"
     );
+}
+
+// ---- which project, and how it is called ----
+
+const PACKAGE: &str = "[package]\nname = \"NAME\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+
+/// The audit reads the files to find the project, `check` asks cargo. Both have to
+/// come to the same folder.
+#[test]
+fn the_audit_finds_the_same_project_as_cargo() {
+    let p = Project::new("layouts");
+    let package = |name: &str, more: &str| {
+        let manifest = PACKAGE.replace("NAME", &name.replace('/', "-")) + more;
+        p.write(&format!("{name}/Cargo.toml"), &manifest);
+        p.write(&format!("{name}/src/lib.rs"), "");
+    };
+    p.write(
+        "Cargo.toml",
+        "[workspace]\nresolver = \"2\"\nmembers = [\"crates/*\"]\nexclude = [\n  \"alone\", # not ours\n]\n",
+    );
+    std::fs::remove_dir_all(p.0.join("src")).unwrap();
+    package("crates/member", "");
+    package("alone", "");
+    package("own", "\n[workspace]\n");
+    p.commit();
+    for name in ["crates/member", "alone", "own"] {
+        p.write(&format!("{name}/src/lib.rs"), UNWRAP.trim_start());
+    }
+    for (folder, changes) in [
+        (".", 3),
+        ("crates/member/src", 3),
+        ("alone", 1),
+        ("own/src", 1),
+    ] {
+        let files = format!("{changes} changed file");
+        let args = ["--dir", folder];
+        expect(p.run(&[&["audit"], &args[..]].concat()), 1, &[&files]);
+        let fast = [&["check", "--fast"], &args[..]].concat();
+        expect(p.run(&fast), 1, &[&files]);
+    }
+}
+
+#[test]
+fn the_audit_needs_no_toolchain() {
+    let p = Project::new("toolchain");
+    // Rustup would try to download it. There is no such version.
+    p.write("rust-toolchain.toml", "[toolchain]\nchannel = \"1.0.99\"\n");
+    p.commit();
+    p.add("src/lib.rs", UNWRAP);
+    let found = ["1 changed file ", "src/lib.rs:17  unwrap"];
+    let mut command = p.command(&["audit"]);
+    command.env_remove("RUSTUP_TOOLCHAIN");
+    expect(read(command.output().unwrap()), 1, &found);
+
+    // Nor does it need cargo: only git is left here.
+    let paths = std::env::var_os("PATH").unwrap();
+    let is_in = |dir: &PathBuf, name: &str| {
+        let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+        dir.join(file).is_file()
+    };
+    let others: Vec<PathBuf> = std::env::split_paths(&paths)
+        .filter(|dir| !is_in(dir, "cargo"))
+        .collect();
+    if others.iter().any(|dir| is_in(dir, "git")) {
+        let mut command = p.command(&["audit"]);
+        command.env("PATH", std::env::join_paths(others).unwrap());
+        expect(read(command.output().unwrap()), 1, &found);
+    }
+}
+
+#[test]
+fn a_folder_without_a_project_gets_advice() {
+    let p = Project::new("monorepo");
+    std::fs::rename(p.0.join("Cargo.toml"), p.0.join("moved")).unwrap();
+    std::fs::create_dir_all(p.0.join("backend")).unwrap();
+    std::fs::rename(p.0.join("moved"), p.0.join("backend/Cargo.toml")).unwrap();
+    for command in ["check", "audit"] {
+        let advice = [
+            "no Cargo.toml in",
+            "There is 1 project below it",
+            "--dir backend",
+        ];
+        expect(p.run(&[command]), 3, &advice);
+        let advice = ["there is no folder `nowhere`"];
+        expect(p.run(&[command, "--dir", "nowhere"]), 3, &advice);
+    }
+    let advice = ["unknown option `--all-features`", "check -- --all-features"];
+    expect(p.run(&["check", "--all-features"]), 3, &advice);
+}
+
+#[test]
+fn nobody_has_to_read_the_whole_report() {
+    let p = Project::new("pipe");
+    let mut command = p.command(&["check", "--fast"]);
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    drop(child.stdout.take()); // like `| head -0`
+    let (code, text) = read(child.wait_with_output().unwrap());
+    assert_eq!((code, text.as_str()), (3, ""));
+}
+
+#[test]
+fn a_report_has_no_colours_in_it() {
+    let p = Project::new("colours");
+    p.write("build.rs", "fn main() {\n    panic!(\"no protoc\");\n}\n");
+    let mut command = p.command(&["check"]);
+    let out = command.env("CARGO_TERM_COLOR", "always").output().unwrap();
+    let (code, text) = read(out);
+    assert!(code == 1 && text.contains("no protoc"), "{text}");
+    assert!(!text.contains('\u{1b}'), "{text:?}");
 }
