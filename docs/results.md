@@ -29,13 +29,15 @@ How these were made, and their limits: [bench/README.md](../bench/README.md). Ev
 | any version of a dependency | passes | passes | **stops it** | **stops it** |
 | error dropped with let _ | passes | passes | **stops it** | passes |
 | wrong formula, no test for it | passes | passes | passes | passes |
-| test that can not fail | passes | passes | passes | passes |
+| test that can not fail | passes | passes | passes | **stops it** |
 
-Usual CI (tests and clippy) stops 1 of 20, with the stricter lints 10. rustsure stops 17 of 20.
+Usual CI (tests and clippy) stops 1 of 20, with the stricter lints 10. rustsure stops 18 of 20.
 
-rustsure misses the last three. For the first of them there is a Clippy lint, `let_underscore_must_use`. rustsure leaves it off, because `let _ =` is often meant that way, and only shows a note. The other two need somebody who knows what the code is meant to do.
+Until version 0.3.1 it was 17. The test that can not fail (`assert!(true)`) was corrected after we had published that it gets past, so it says less than the others.
 
-(Until 22 December 2026 this page called all three out of reach for such a tool. For `let _ =` that was wrong.)
+rustsure misses two. For the dropped error there is a Clippy lint, `let_underscore_must_use`. rustsure leaves it off, because `let _ =` is often meant that way, and only shows a note. The wrong formula needs somebody who knows what the code is meant to do.
+
+(Until 22 December 2026 this page called these two and the test that can not fail out of reach for such a tool. For `let _ =` and for the test that was wrong.)
 
 ### Good changes (stopping one is a false alarm)
 
@@ -182,7 +184,7 @@ On the same five tasks:
 
 `rustsure audit` on each of the last 60 commits that touch Rust code, in 44 well-known projects. A stop is not always a mistake: many of these commits do add an `unwrap()` without a reason, or remove a test. So we read the stops.
 
-The number that counts comes from ten projects that we had not looked at before the rules were final:
+The number that counts comes from ten projects that we had not looked at before the rules of version 0.3.1 were final:
 
 | Project | Stopped |
 |---|---:|
@@ -206,13 +208,15 @@ In our judgement 41 of the 49 ask a fair question: a new `unwrap()`, `unsafe` or
 - `io::stdin().is_terminal()` in async code, which does not block (atuin `d6c56aa`)
 - A regular expression that is written in the code, over several lines (delta `f8c55e2`)
 
-They are left as they are, so that the number stays a fair one.
+They were left as they are in 0.3.1, so that the number stays a fair one.
+
+The version after it stops 46 of the same 600 commits. Five false alarms are gone: the last three points of the list, atuin `5724631`, and h2 `62f878b`, which we had first called a fair question. Two new stops are fair in our judgement (chrono `ea1f11b`, delta `99e86c4`). Four false alarms are still there: chrono `ebc808e`, pyo3 `714d286`, sea-orm `d782b3e` and `22f6400`. We have read these commits now, so this second number is no proof.
 
 ### How it got there
 
 We did this three times. Each time we chose ten new projects, measured, read every stop, and only then corrected the rules:
 
-| Projects | Rules at that time | Stopped | Our mistakes | Same projects now |
+| Projects | Rules at that time | Stopped | Our mistakes | Same projects with 0.3.1 |
 |---|---|---:|---:|---:|
 | actix-web, diesel, fd, just, nextest, ratatui, rayon, regex, tracing, zoxide | 0.3.0 | 49 of 557 (9%) | 16 | 33 of 557 (6%) |
 | crossbeam, tonic, prost, mio, image, hyperfine, rand, gitoxide, gitui, eza | between 0.3.0 and 0.3.1 | 63 of 541 (12%) | 22 | 46 of 541 (9%) |
@@ -222,4 +226,4 @@ The last column proves little, because the rules were corrected with these proje
 
 Two corrections. This page once said that version 0.3.0 made 7 mistakes in the first row. It was 16: in 9 commits the `unwrap()` was there before, and the author only edited its line. And after we had read the last ten projects we found an error in the new rule, which let some copied lines pass. The numbers here are measured again without it; the last ten projects gave the same 49 commits.
 
-Repeat it with `python bench/commits.py unseen -v`. The commits are fixed, so the answer is always the same.
+Repeat it with `python bench/commits.py unseen -v`. The commits are fixed, so the same version always gives the same answer.
