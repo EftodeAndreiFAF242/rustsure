@@ -68,7 +68,7 @@ pub enum Content {
 }
 
 impl Content {
-    fn read(file: &Path) -> Content {
+    pub fn read(file: &Path) -> Content {
         match std::fs::metadata(file) {
             Ok(about) if about.len() > MOST_BYTES => {
                 Content::Big(about.len(), about.modified().ok())
@@ -78,7 +78,7 @@ impl Content {
     }
 
     /// As git would check it out, with the line ends of this system.
-    fn in_commit(root: &Path, commit: &str, path: &Path) -> Content {
+    pub fn in_commit(root: &Path, commit: &str, path: &Path) -> Content {
         let name = path.to_string_lossy().replace('\\', "/");
         let out = Command::new("git")
             .arg("-C")
@@ -99,6 +99,24 @@ pub fn files(root: &Path, diff: &Diff) -> Files {
     let paths = diff.changes.iter().map(|change| change.path.clone());
     paths
         .map(|path| (path.clone(), Content::read(&root.join(path))))
+        .collect()
+}
+
+/// Work of the user in hidden files, such as `.github/workflows/ci.yml`. The check leaves
+/// them out, but `git reset --hard` does not.
+pub fn hidden_work(root: &Path, base: &str) -> Files {
+    let changed = ["diff", "--name-only", "--relative", "-z", base];
+    let new = ["ls-files", "--others", "--exclude-standard", "-z"];
+    let names = |args: &[&str]| {
+        let out = Command::new("git").arg("-C").arg(root).args(args).output();
+        let out = out.map_or_else(|_| Vec::new(), |out| out.stdout);
+        String::from_utf8_lossy(&out).into_owned()
+    };
+    let all = names(&changed) + &names(&new);
+    let is_hidden = |name: &&str| name.split('/').any(|part| part.starts_with('.'));
+    let files = all.split('\0').filter(is_hidden);
+    files
+        .map(|name| (PathBuf::from(name), Content::read(&root.join(name))))
         .collect()
 }
 

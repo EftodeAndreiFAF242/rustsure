@@ -395,6 +395,10 @@ fn a_batch_file_can_be_the_agent() {
 /// The user has started something, and has not committed it.
 fn with_open_work() -> (Project, String) {
     let p = Project::new();
+    p.write(".github/ci.yml", "old");
+    p.commit();
+    p.write(".github/ci.yml", "new");
+    p.write(".cargo/config.toml", "# mine\n");
     p.write("src/lib.rs", &format!("{LIB}\npub const MINE: u8 = 7;\n"));
     p.write("notes.txt", "to do");
     let lib = p.read("src/lib.rs");
@@ -411,6 +415,10 @@ fn work_of_the_user_is_never_lost() {
         has(&out, &["so it is back", "the agent changed nothing"]);
         assert_eq!(p.read("src/lib.rs"), lib, "{steps}");
         assert_eq!(p.read("notes.txt"), "to do", "{steps}");
+        // The check leaves hidden files out, but they are work as well.
+        assert_eq!(p.read(".github/ci.yml"), "new", "{steps}");
+        assert_eq!(p.read(".cargo/config.toml"), "# mine\n", "{steps}");
+        assert_eq!(p.read("target/rustsure/before-1/.github/ci.yml"), "new");
     }
 }
 

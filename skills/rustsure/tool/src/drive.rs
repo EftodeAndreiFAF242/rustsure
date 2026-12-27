@@ -42,8 +42,11 @@ pub fn run(root: &Path, plan: &Plan, options: &Options) -> Result<ExitCode, Stri
     let (advice, languages) = scan::for_prompt(root)?;
     // Changes that are there already are not the work of the agent.
     let mut before = files(root, &project.look()?);
-    if !before.is_empty() {
-        tell_about_open_work(root, project.base, &before)?;
+    let hidden = project.base.map(|base| best::hidden_work(root, base));
+    let hidden = hidden.unwrap_or_default();
+    if !before.is_empty() || !hidden.is_empty() {
+        let all = [&before[..], &hidden[..]].concat();
+        tell_about_open_work(root, project.base, &all)?;
     }
     let known = work::functions_of(&before);
     let mut seen_tests = project.work(&known)?.tests();
@@ -78,7 +81,7 @@ pub fn run(root: &Path, plan: &Plan, options: &Options) -> Result<ExitCode, Stri
         let ended_well = ask(root, plan, &prompt)?;
 
         // Models stumble: a broken tool call, or a plan and no work. That is no round.
-        let now = project.after_a_round(&before, &last_files)?;
+        let now = project.after_a_round(&before, &hidden, &last_files)?;
         if now == last_files && !(step == "review" && ended_well) {
             idle += 1;
             let cannot_start = !ended_well && start.elapsed() < Duration::from_secs(10);
@@ -285,8 +288,17 @@ impl Project<'_> {
         best.restore(self.root, &self.look()?, self.base)
     }
 
+    /// Is it gone, or as it is in the commit?
+    fn is_reset(&self, (path, content): &(PathBuf, Content)) -> bool {
+        let now = Content::read(&self.root.join(path));
+        let in_commit = |base| Content::in_commit(self.root, base, path);
+        matches!(content, Content::Kept(_))
+            && now != *content
+            && (now == Content::Missing || self.base.map(in_commit) == Some(now))
+    }
+
     /// The changed files, after some repairs that need no agent.
-    fn after_a_round(&self, before: &Files, last: &Files) -> Result<Files, String> {
+    fn after_a_round(&self, before: &Files, hidden: &Files, last: &Files) -> Result<Files, String> {
         let mut now = files(self.root, &self.look()?);
         let old = |path: &Path| before.iter().any(|(p, _)| p == path);
         for (path, _) in now.clone().iter().filter(|(path, _)| !old(path)) {
@@ -301,7 +313,8 @@ impl Project<'_> {
                 now = files(self.root, &self.look()?);
             }
         }
-        let lost = lost(self.root, self.base, before, last, &now);
+        let mut lost = lost(self.root, self.base, before, last, &now);
+        lost.extend(hidden.iter().filter(|file| self.is_reset(file)).cloned());
         if !lost.is_empty() {
             println!("\n=== rustsure drive: the agent threw work away that was not committed (git reset, checkout or stash), so it is back:");
             for (path, _) in &lost {
@@ -550,7 +563,7 @@ fn review_prompt(task: &str, work: &Work, gone: &[String], advice: &str, facts: 
     let code = if code.is_empty() {
         "No Rust function was changed or added so far. Is that right for this task?\n\n".into()
     } else {
-        format!("This is the new code, without its tests. It is in the files already, and not committed yet:\n\n{code}")
+        format!("This is the new code, without its tests. It is in the files already:\n\n{code}")
     };
     let mut open = String::new();
     if !work.untested().is_empty() {
