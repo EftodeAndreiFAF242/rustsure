@@ -235,10 +235,15 @@ fn a_repository_that_git_refuses_to_read_is_not_judged_whole() {
     let p = Project::new("owner");
     p.add("src/lib.rs", UNWRAP);
     p.commit();
-    // Git has this switch for its own tests.
+    // Git has this switch for its own tests. The machines of GitHub trust every folder,
+    // so the settings of the machine must not count here.
+    p.write(".git/no-settings", "");
     let run = |args: &[&str]| {
         let mut command = p.command(args);
-        command.env("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1");
+        command
+            .env("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", p.0.join(".git/no-settings"));
         read(command.output().unwrap())
     };
     for args in [&["audit"][..], &["audit", "--base", "HEAD"]] {
