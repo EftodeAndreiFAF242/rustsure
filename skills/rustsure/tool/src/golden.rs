@@ -134,7 +134,23 @@ pub fn write(root: &Path, cases: &[Case], keep: bool) -> Result<Tests, String> {
         }
         return Ok(draft.report(PathBuf::new()));
     }
-    let mut tests = draft.report(PathBuf::from(file.strip_prefix(root).unwrap_or(&file)));
+    let shown = file.strip_prefix(root).unwrap_or(&file).display();
+    let mut tests = draft.report(shown.to_string().replace('\\', "/").into());
+    for note in &mut tests.notes {
+        let name = note
+            .strip_suffix(NO_FUNCTION)
+            .unwrap_or("")
+            .trim_end_matches(": ");
+        let other = libs
+            .iter()
+            .find(|(_, _, source)| source.function(name).is_some());
+        if let Some((_, krate, _)) = other {
+            *note = format!(
+                "{name}: it is in the package `{krate}`, and only one package gets tests. For that one, take \
+                 the calls of the others out of the script"
+            );
+        }
+    }
     tests.notes.extend(edits.notes);
     // Next time, a call that is in the copy and not in the file is one that the user deleted.
     for (name, lines) in edits.deleted {

@@ -244,6 +244,38 @@ fn says_what_to_do_when_there_is_no_library() {
 }
 
 #[test]
+fn a_function_in_another_package_is_not_called_missing() {
+    let p = Project::new(&[(
+        "old.py",
+        "def add(a, b): return a + b\ndef low(s): return s.lower()\ndef gone(n): return n\n",
+    )]);
+    for (name, code) in [
+        ("one", "pub fn add(a: i64, b: i64) -> i64 { a + b }"),
+        ("two", "pub fn low(s: &str) -> String { s.to_lowercase() }"),
+    ] {
+        p.write(
+            &format!("{name}/Cargo.toml"),
+            &format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+        );
+        p.write(&format!("{name}/src/lib.rs"), code);
+    }
+    p.write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"one\", \"two\"]\nresolver = \"2\"\n",
+    );
+    p.write("target/rustsure/original.py", "from old import *\nshow('add', add, 1, 2)\nshow('add', add, 5, 2)\nshow('low', low, 'A')\nshow('gone', gone, 'A')\n");
+    let (_, out) = p.rustsure(&["original"]);
+    has(
+        &out,
+        &[
+            "now tests in one/tests/original_behaviour.rs",
+            "low: it is in the package `two`, and only one package gets tests",
+            "gone: the library has no public function of this name",
+        ],
+    );
+}
+
+#[test]
 fn python_files_find_each_other() {
     let p = Project::new(&[
         // A script that is usually started in its own folder.
