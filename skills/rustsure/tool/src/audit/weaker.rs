@@ -144,12 +144,18 @@ fn leaves_early(test: &Test, new: &[Line], touched: impl Fn(usize) -> bool) -> O
         let rest = code.trim().strip_prefix("return");
         rest.is_some_and(|rest| !rest.starts_with(is_word))
     };
+    // `if true { return; }` is a way around the warning about unreachable code.
+    let always = |at: usize| {
+        let rest = new[at].code.trim().strip_prefix("if true {");
+        let next = new.get(at + 1).map_or("", |line| line.code.as_str());
+        rest.is_some_and(|rest| returns(rest) || rest.is_empty() && returns(next))
+    };
     let mut depth = 0usize;
     for at in test.body.clone() {
         let code = new[at].code.as_str();
         let leaves = match depth {
             0 => returns(body_on_first_line(&new[at..])),
-            _ => depth == 1 && returns(code),
+            _ => depth == 1 && (returns(code) || always(at)),
         };
         let below = new[at + 1..test.body.end].iter();
         // The last line is the `}` of the test.
@@ -257,6 +263,8 @@ mod tests {
             ("#[cfg(any())]\nmod t {\n    #[test]\n    fn a() {\n        assert_eq!(c(), 1);\n    }\n}", 4),
             ("#[test]\nfn a() {\n    return;\n    let b = c();\n    assert_eq!(b, 1);\n}", 3),
             ("#[test]\nfn a() { return;\n    assert_eq!(c(), 1);\n}", 2),
+            ("#[test]\nfn a() {\n    if true { return; }\n    assert_eq!(c(), 1);\n}", 3),
+            ("#[test]\nfn a() {\n    if true {\n        return;\n    }\n    assert_eq!(c(), 1);\n}", 3),
             ("#[test]\n#[should_panic]\nfn a() {\n    assert_eq!(c(), 1);\n}", 2),
         ] {
             assert_eq!(after(new), [(line, false)], "{new}");
