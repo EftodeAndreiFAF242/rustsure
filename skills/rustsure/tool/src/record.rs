@@ -254,8 +254,8 @@ impl Language {
             }
         }
         Err(format!(
-            "the original is {} code. That needs {}, and it is not here",
-            self.name, self.needs
+            "to run the original, rustsure needs {}, and it is not here",
+            self.needs
         ))
     }
 }
