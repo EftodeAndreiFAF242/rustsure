@@ -42,6 +42,7 @@ pub struct Finding {
 }
 
 /// `// rustsure: ok <reason>` on the line, or alone on the line above, accepts it.
+const BLOCKING: &str = "blocking-in-async";
 const ACCEPT: &str = "rustsure: ok";
 
 struct Rule {
@@ -514,25 +515,41 @@ fn is_test_path(path: &str) -> bool {
     path.split('/').any(is_test)
 }
 
-/// What the lines of one hunk have on both sides, so that an edited line is not taken
-/// for a new one.
+/// How often each rule finds something in the lines of one side of a hunk, so that an
+/// edited line is not taken for a new one.
 #[derive(Default)]
 struct Counts {
-    unwraps: usize,
-    bare_unsafe: usize,
+    hits: HashMap<&'static str, usize>,
     questions: usize,
 }
 
-fn counts(lines: &[Line], range: Range<usize>) -> Counts {
+fn counts(lines: &[Line], imports: &Imports, range: Range<usize>) -> Counts {
     let mut counts = Counts::default();
     for i in range {
         let Some(line) = lines.get(i) else { break };
-        counts.unwraps += unwraps(&line.code);
-        let is_bare = opens_unsafe(&line.code) && !has_safety_comment(lines, i);
-        counts.bare_unsafe += usize::from(is_bare);
+        for (rule, hits) in hits(lines, imports, i) {
+            *counts.hits.entry(rule).or_default() += hits;
+        }
         counts.questions += line.code.matches('?').count();
     }
     counts
+}
+
+/// The rules that a line breaks which may have been like this before, and how often.
+fn hits(lines: &[Line], imports: &Imports, i: usize) -> Vec<(&'static str, usize)> {
+    let code = lines[i].code.as_str();
+    let mut found = vec![("unwrap", unwraps(code))];
+    if opens_unsafe(code) && !has_safety_comment(lines, i) {
+        found.push(("unsafe", 1));
+    }
+    let others = RULES.iter().filter(|rule| rule.name != "unwrap");
+    let others = others.filter(|rule| breaks(rule, lines, i));
+    found.extend(others.map(|rule| (rule.name, 1)));
+    if lines[i].in_async && imports.blocking_call(lines, i).is_some() {
+        found.push((BLOCKING, 1));
+    }
+    found.retain(|(_, count)| *count > 0);
+    found
 }
 
 /// The lines of a hunk in the old file, and what both of its sides have.
@@ -546,14 +563,15 @@ struct Sides {
 struct Hunks(HashMap<usize, Sides>);
 
 impl Hunks {
-    fn of(file: &File) -> Hunks {
+    fn of(file: &File, imports: &Imports) -> Hunks {
+        let old_imports = Imports::of(&file.old);
         let pairs = file.change.hunks.iter().zip(&file.before.hunks);
         let sides = pairs.map(|(hunk, old)| {
             let new = hunk.new.start.saturating_sub(1)..hunk.new.end.saturating_sub(1);
             let sides = Sides {
                 old: old.clone(),
-                was: counts(&file.old, old.clone()),
-                now: counts(&file.lines, new),
+                was: counts(&file.old, &old_imports, old.clone()),
+                now: counts(&file.lines, imports, new),
             };
             (hunk.new.start, sides)
         });
@@ -573,8 +591,8 @@ type Found = (Level, &'static str, String);
 
 fn rust_file(file: &File, project: &Project, old: &mut OldLines, out: &mut Vec<Finding>) {
     let mut found_here: Vec<Finding> = Vec::new();
-    let hunks = Hunks::of(file);
     let imports = Imports::of(&file.lines);
+    let hunks = Hunks::of(file, &imports);
     let raw: Vec<&str> = file.source.lines().collect();
     let names: BTreeSet<String> = weaker::tests(&file.old)
         .into_iter()
@@ -696,20 +714,21 @@ fn is_old(
         return moved;
     };
     // Its place has at least as many of these in the old lines as in the new ones.
-    let edited = match rule {
-        "unwrap" => was.unwraps >= now.unwraps,
-        "unsafe" => was.bare_unsafe >= now.bare_unsafe,
-        _ => false,
-    };
+    let count = |side: &Counts| side.hits.get(rule).copied().unwrap_or(0);
+    // Who touches unfinished code should finish it.
+    let edited = count(was) > 0 && count(was) >= count(now) && rule != "unfinished";
     if edited && !moved {
         // This old line is used up. It cannot excuse a copy somewhere else.
         for at in before.clone() {
             let Some(line) = file.old.get(at) else { break };
+            let in_test = file.is_test || line.in_test;
             let has = match rule {
                 "unwrap" => unwraps(&line.code) > 0,
-                _ => opens_unsafe(&line.code),
+                "unsafe" => opens_unsafe(&line.code),
+                name => RULES
+                    .iter()
+                    .any(|r| r.name == name && breaks(r, &file.old, at)),
             };
-            let in_test = file.is_test || line.in_test;
             if has && old.take(rule, in_test, place(&file.old, at)) {
                 break;
             }
@@ -774,24 +793,23 @@ fn attributes(lines: &[Line], i: usize, in_test: bool) -> Vec<Found> {
     found
 }
 
+fn breaks(rule: &Rule, lines: &[Line], i: usize) -> bool {
+    let code = lines[i].code.as_str();
+    if rule.name == "unwrap" {
+        return unwraps(code) > 0 && !fine_to_unwrap(lines, i);
+    }
+    let is_explained = rule.name == "escape-hatch"
+        && (code.contains("transmute") && has_safety_comment(lines, i)
+            || code.contains("mem::forget(") && explains_forget(lines, i));
+    rule.needles.iter().any(|n| contains_call(code, n)) && !is_explained
+}
+
 /// The table of rules, for code outside of tests.
 fn shortcuts(lines: &[Line], i: usize, raw: &str) -> Vec<Found> {
     let code = lines[i].code.as_str();
     let mut found = Vec::new();
-    for rule in RULES {
-        let hit = match rule.name {
-            "unwrap" => unwraps(code) > 0 && !fine_to_unwrap(lines, i),
-            "escape-hatch" => {
-                let explained = code.contains("transmute") && has_safety_comment(lines, i)
-                    || code.contains("mem::forget(") && explains_forget(lines, i);
-                rule.needles.iter().any(|n| contains_call(code, n)) && !explained
-            }
-            _ => rule.needles.iter().any(|n| contains_call(code, n)),
-        };
-        if hit {
-            found.push((rule.level, rule.name, rule.why.into()));
-        }
-    }
+    let broken = RULES.iter().filter(|rule| breaks(rule, lines, i));
+    found.extend(broken.map(|rule| (rule.level, rule.name, rule.why.into())));
     if code.contains(".expect(\"\")") && raw.contains(".expect(\"\")") {
         let why = "an empty reason is no reason; say why this cannot fail, or return an error";
         found.push((Level::Block, "empty-reason", why.into()));
@@ -802,7 +820,7 @@ fn shortcuts(lines: &[Line], i: usize, raw: &str) -> Vec<Found> {
 fn blocking(imports: &Imports, lines: &[Line], i: usize) -> Option<Found> {
     let call = imports.blocking_call(lines, i)?;
     let why = format!("`{call}` holds up every other task on this thread; use the async version or `spawn_blocking`");
-    Some((Level::Block, "blocking-in-async", why))
+    Some((Level::Block, BLOCKING, why))
 }
 
 /// An attribute that stands above `#[test]`, or one for the whole file.
@@ -929,7 +947,8 @@ fn fine_to_unwrap(lines: &[Line], i: usize) -> bool {
         let owner = owner(lines, i, &code[..at]);
         code[at..].starts_with(".unwrap()")
             && (FINE_TO_UNWRAP.iter().any(|end| owner.ends_with(end))
-                || is_fixed_or_poisoned(&owner))
+                || is_fixed_or_poisoned(&owner)
+                || writes_to_a_string(lines, i, &owner))
             || code[at..].starts_with(".unwrap_or")
     })
 }
@@ -980,6 +999,51 @@ fn is_fixed_or_poisoned(owner: &str) -> bool {
         ".wait_timeout_while",
     ];
     is_regex && is_text || waits.iter().any(|w| name.ends_with(w)) && !arguments.is_empty()
+}
+
+/// `write!(text, ...)` can only fail if `text` can, and a `String` cannot.
+fn writes_to_a_string(lines: &[Line], i: usize, owner: &str) -> bool {
+    let starts = ["write!(", "writeln!("];
+    let Some(at) = starts
+        .iter()
+        .filter_map(|s| Some(owner.rfind(s)? + s.len()))
+        .max()
+    else {
+        return false;
+    };
+    let name = owner[at..].trim_start_matches("&mut ");
+    let name = name.split([',', ')']).next().unwrap_or("").trim();
+    let is_name = !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_');
+    let ways = [
+        format!("let mut {name} = String::"),
+        format!("let mut {name}: String"),
+        format!("let mut {name} = format!("),
+        format!("{name}: &mut String"),
+        format!("mut {name}: String"),
+    ];
+    // The nearest line that gives it a type decides.
+    let declares = |line: &&Line| {
+        let code = line.code.as_str();
+        [
+            format!("let {name}"),
+            format!("let mut {name}"),
+            format!("{name}: "),
+        ]
+        .iter()
+        .any(|start| contains_word(code, start))
+    };
+    let declared = lines[..i].iter().rev().take(300).find(declares);
+    is_name && declared.is_some_and(|line| ways.iter().any(|way| contains_word(&line.code, way)))
+}
+
+/// Is this in the code, and not only the end or the start of a longer name?
+fn contains_word(code: &str, word: &str) -> bool {
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    code.match_indices(word).any(|(at, _)| {
+        let ends = word.ends_with(is_word);
+        !(word.starts_with(is_word) && code[..at].ends_with(is_word))
+            && !(ends && code[at + word.len()..].starts_with(is_word))
+    })
 }
 
 /// `mem::forget(x)` is right when dropping `x` would be wrong, and the comment says so.
@@ -1333,6 +1397,7 @@ mod tests {
             "Regex::new(\n        r\"^a+$\",\n    )\n    .unwrap()",
             "Regex::new(\n        r\"(?x)\n        ^a+$ # it's (all\n        \",\n    )\n    .unwrap()",
             "regex::RegexSet::new([\"a\", \"b\"]).unwrap()",
+            "let mut s = String::new();\n    for a in b {\n        write!(s, \"{a:02x}\").unwrap();\n    }\n    writeln!(&mut s).unwrap()",
             "ready\n        // a poisoned lock\n        .wait_while(guard, |a| !*a)\n        .unwrap()",
         ] {
             let source = format!("fn a() -> A {{\n    {fine}\n}}\n");
@@ -1342,6 +1407,10 @@ mod tests {
             "Regex::new(\n        &input,\n    )\n    .unwrap()",
             "Regex::new(&format!(\"{a}+\")).unwrap()",
             "child.wait().unwrap()",
+            "let mut s = File::create(p)?;\n    write!(s, \"a\").unwrap()",
+            "let mut s = String::new();\n    let mut s = s.file();\n    write!(s, \"a\").unwrap()",
+            "write!(s, \"a\").unwrap()",
+            "write!(s.file, \"a\").unwrap()",
             "a.map(Result::unwrap)",
             "Option::unwrap(a)",
             "a.unwrap_err()",
@@ -1449,6 +1518,11 @@ mod tests {
                 "a.lock().pop().unwrap();",
             ),
             ("unsafe { f(a) }", "unsafe { f(b) }"),
+            ("transmute::<_, B>(a)", "transmute::<A, B>(a)"),
+            (
+                "async fn a() {\n  let b = std::fs::read(c)?;\n}",
+                "async fn a() {\n  let b = std::fs::read(d)?;\n}",
+            ),
             ("// None: a.unwrap()\na.unwrap();", "b.unwrap();"),
             // A comment behind the call is no part of it, before or after.
             ("a.unwrap(); // why not", "b.unwrap();"),
@@ -1477,6 +1551,17 @@ mod tests {
         let lints = ["#[allow(dead_code)]", "#[allow(clippy::all)]"];
         assert_eq!(blamed(lints[0], lints[1]), ["silenced-lint"]);
         assert_eq!(blamed("todo!()", "todo!(\"later\")"), ["unfinished"]);
+        assert_eq!(
+            blamed("Box::new(a)", "Box::leak(Box::new(a))"),
+            ["escape-hatch"]
+        );
+        assert_eq!(
+            blamed(
+                "async fn a() {\n  tokio::fs::read(d).await?;\n}",
+                "async fn a() {\n  std::fs::read(d)?;\n}"
+            ),
+            [BLOCKING]
+        );
     }
 
     #[test]
