@@ -59,7 +59,7 @@ If your agent commits its work, write `rustsure check --base origin/main`. Witho
 | [Qwen Code](https://qwenlm.github.io/qwen-code-docs/en/users/features/hooks/) | `.qwen/settings.json` | approve the hook once when it asks | after 8 refusals in a row |
 | [Codex](https://learn.chatgpt.com/docs/hooks) | `.codex/hooks.json` | trust it with `/hooks` | its documentation names no limit |
 
-We ran it in Claude Code and Qwen Code. The line for Codex follows its documentation and is not tested yet.
+We ran it in Claude Code, and an earlier form of it in Qwen Code. The line for Codex follows its documentation and is not tested yet.
 
 Good to know:
 
