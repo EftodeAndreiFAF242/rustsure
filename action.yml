@@ -7,7 +7,7 @@ branding:
 
 inputs:
   base:
-    description: Judge the changes since this branch or commit. Empty means the base of the pull request, or the previous commit on a push.
+    description: Judge the changes since this branch or commit. Empty means the base of the pull request. On a push it is the previous commit, or the main branch if there is none, as on a new branch or after a force push.
     default: ""
   command:
     description: "`check` for everything, `audit` for only the shortcut audit (seconds, no build)"
