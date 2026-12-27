@@ -87,9 +87,13 @@ impl Project {
     }
 
     fn run(&self, args: &[&str], steps: &str) -> (i32, String) {
+        self.run_in("", args, steps)
+    }
+
+    fn run_in(&self, folder: &str, args: &[&str], steps: &str) -> (i32, String) {
         let out = Command::new(env!("CARGO_BIN_EXE_rustsure"))
             .args(args)
-            .current_dir(&self.0)
+            .current_dir(self.0.join(folder))
             .env_remove("CARGO_TARGET_DIR")
             .env("STEPS", steps)
             .output()
@@ -184,6 +188,7 @@ fn act(action: &str) {
             "src/lib.rs",
             &format!("\n#[test]{}", DOUBLE.split("#[test]").nth(1).unwrap()),
         ),
+        "in-part" => add("crates/a/src/lib.rs", DOUBLE),
         "readme" => add("README.md", "It is done.\n"),
         "loose-file" => add("src/extra.rs", "pub fn extra() -> u8 {\n    1 +\n}\n"),
         "name-it" => {
@@ -636,4 +641,45 @@ fn wrong_calls_are_named_before_the_agent_starts() {
         assert_eq!(code, 3, "{out}");
         has(&out, &[message]);
     }
+}
+
+/// The agent works at the top of a workspace, but the user may stand in a part of it.
+#[test]
+fn a_task_can_come_from_a_part_of_the_workspace() {
+    let p = Project::new();
+    let part = "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+    p.write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"crates/a\"]\nresolver = \"2\"\n",
+    );
+    p.write("crates/a/Cargo.toml", part);
+    p.write("crates/a/src/lib.rs", LIB);
+    p.write("crates/a/spec.txt", "Twice as much.");
+    std::fs::remove_dir_all(p.0.join("src")).unwrap();
+    p.commit();
+    let me = std::env::current_exe().unwrap();
+    let args = [
+        "drive",
+        "Do what spec.txt says.",
+        "--",
+        me.to_str().unwrap(),
+        "agent",
+        "--exact",
+        "--ignored",
+    ];
+    let (code, out) = p.run_in("crates/a", &args, "in-part nothing");
+    assert_eq!(code, 0, "{out}");
+    let folder = Path::new("crates").join("a");
+    has(
+        &p.prompt(1),
+        &[
+            "This is `spec.txt`:\n```\nTwice as much.",
+            "`crates/a/src/lib.rs`",
+        ],
+    );
+    has(
+        &p.prompt(1),
+        &[&format!("in the folder `{}`", folder.display())],
+    );
+    has(&out, &["finished after 2 rounds", "new tests: 1"]);
 }

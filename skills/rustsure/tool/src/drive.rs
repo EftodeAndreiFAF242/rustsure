@@ -58,7 +58,7 @@ pub fn run(root: &Path, plan: &Plan, options: &Options) -> Result<ExitCode, Stri
     before = files(root, &project.look()?); // now there may be a Cargo.lock
 
     let mut original = record::original(root, plan, &languages)?;
-    let task = &with_files(root, &task);
+    let task = &with_files(root, part_of(root).as_deref(), &task);
     let me = init::how_to_call(root);
     let mut last_files = before.clone();
     let mut last_report = String::new();
@@ -396,12 +396,25 @@ fn lost(root: &Path, base: Option<&str>, before: &Files, last: &Files, now: &Fil
     users.filter(|(path, _)| in_commit(path)).cloned().collect()
 }
 
+/// The folder of the user, if it is a part of the workspace: `crates/a`. The work goes on
+/// at the top, but the task was written down here.
+fn part_of(root: &Path) -> Option<PathBuf> {
+    let here = std::env::current_dir().ok()?.canonicalize().ok()?;
+    let part = here.strip_prefix(root.canonicalize().ok()?).ok()?;
+    (!part.as_os_str().is_empty()).then(|| part.to_path_buf())
+}
+
 /// The files that the task names, such as the original of a port. A small model
 /// does not always open them, and then it invents what they say.
-fn with_files(root: &Path, task: &str) -> String {
+fn with_files(root: &Path, part: Option<&Path>, task: &str) -> String {
     const MOST_BYTES: usize = 12_000;
     let mut text = task.to_string();
+    if let Some(part) = part {
+        let part = part.display();
+        text += &format!("\n\n(This was written in the folder `{part}`. Files that it names are there, if they are not here.)");
+    }
     let mut seen = Vec::new();
+    let mut left = MOST_BYTES;
     for word in task.split(|c: char| c.is_whitespace() || "`'\"(),;:".contains(c)) {
         let word = word.trim_end_matches('.');
         // Rust files change in every round, so the agent has to read them itself.
@@ -409,12 +422,25 @@ fn with_files(root: &Path, task: &str) -> String {
             continue;
         }
         seen.push(word);
-        let inside = !Path::new(word).is_absolute() && !word.contains("..");
-        let content = inside.then(|| std::fs::read_to_string(root.join(word)));
-        if let Some(Ok(content)) = content {
-            if text.len() + content.len() < task.len() + MOST_BYTES {
-                text += &format!("\n\nThis is `{word}`:\n```\n{}\n```", content.trim_end());
-            }
+        if Path::new(word).is_absolute() || word.contains("..") {
+            continue;
+        }
+        let places = [
+            part.map(|part| root.join(part).join(word)),
+            Some(root.join(word)),
+        ];
+        let mut places = places.into_iter().flatten();
+        let Some(file) = places.find(|file| file.is_file()) else {
+            continue;
+        };
+        let size = file.metadata().map_or(u64::MAX, |about| about.len());
+        if size > left as u64 {
+            text += &format!(
+                "\n\n`{word}` is too long to show it here ({size} bytes). Open it, and read what matters for the task."
+            );
+        } else if let Ok(content) = std::fs::read_to_string(&file) {
+            left -= content.len().min(left);
+            text += &format!("\n\nThis is `{word}`:\n```\n{}\n```", content.trim_end());
         }
     }
     text
@@ -787,11 +813,27 @@ mod tests {
     #[test]
     fn files_of_the_task_are_in_the_prompt() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let text = with_files(root, "Look at `Cargo.toml`, src/main.rs and ../SKILL.md.");
+        let text = with_files(
+            root,
+            None,
+            "Look at `Cargo.toml`, src/main.rs and ../SKILL.md.",
+        );
         assert!(text.contains("This is `Cargo.toml`:\n```\n[package]"));
         assert_eq!(text.matches("This is").count(), 1);
         let plain = "Add a flag, e.g. --json.";
-        assert_eq!(with_files(root, plain), plain);
+        assert_eq!(with_files(root, None, plain), plain);
+        // The same from the folder above, and a file that is too long.
+        let above = root.parent().unwrap();
+        let part = Some(Path::new("tool"));
+        let text = with_files(
+            above,
+            part,
+            "See Cargo.toml and tests/gate.rs, tool/src/drive.rs.",
+        );
+        assert!(text.contains("in the folder `tool`") && text.contains("```\n[package]"));
+        std::fs::write(root.join("target/long.txt"), "word ".repeat(5000)).unwrap();
+        let text = with_files(root, None, "See target/long.txt");
+        assert!(text.contains("too long to show it here (25000 bytes)"));
     }
 
     #[test]
