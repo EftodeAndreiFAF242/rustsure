@@ -121,7 +121,7 @@ mkdir -p all/.cargo
 printf '[build]\ntarget = "thumbv7em-none-eabihf"\nrustflags = ["--nonsense"]\n' > all/.cargo/config.toml
 rm -rf "$RUNNER_TEMP/rustsure"
 act all RUSTFLAGS=--nonsense CARGO_BUILD_TARGET=nonsense
-expect "a project with its own target and flags" "0 changed files" "exit 0"
+expect "a project with its own target and flags" "0 shortcuts" "exit 0"
 rm -r all/.cargo
 printf '[toolchain]\nchannel = "1.60.0"\n' > all/rust-toolchain.toml
 rm -rf "$RUNNER_TEMP/rustsure"
