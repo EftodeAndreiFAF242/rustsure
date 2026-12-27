@@ -173,6 +173,11 @@ fn act(action: &str) {
         "delete-manifest" => {
             std::fs::remove_file("Cargo.toml").ok();
         }
+        "reset" => git(here, &["reset", "-q", "--hard"]),
+        "checkout" => git(here, &["checkout", "-q", "--", "."]),
+        "clean" => git(here, &["clean", "-fdq"]),
+        "stash" => git(here, &["stash", "-q", "-u"]),
+        "delete-git" => std::fs::rename(".git", "../git").unwrap(),
         "keep-prompt" => {
             std::fs::copy(".rustsure-prompt.md", "../kept").ok();
         }
@@ -323,4 +328,84 @@ fn a_batch_file_can_be_the_agent() {
         let prompt = p.read("../kept") + &p.prompt(1);
         assert!(prompt.starts_with(ODD), "{prompt}");
     }
+}
+
+/// The user has started something, and has not committed it.
+fn with_open_work() -> (Project, String) {
+    let p = Project::new();
+    p.write("src/lib.rs", &format!("{LIB}\npub const MINE: u8 = 7;\n"));
+    p.write("notes.txt", "to do");
+    let lib = p.read("src/lib.rs");
+    (p, lib)
+}
+
+#[test]
+fn work_of_the_user_is_never_lost() {
+    for steps in ["reset", "good+checkout", "reset+clean", "good+stash"] {
+        let (p, lib) = with_open_work();
+        let (code, out) = p.drive(steps, &[]);
+        // Nothing of the agent is left, so it did nothing.
+        assert_eq!(code, 3, "{steps}: {out}");
+        has(&out, &["so it is back", "the agent changed nothing"]);
+        assert_eq!(p.read("src/lib.rs"), lib, "{steps}");
+        assert_eq!(p.read("notes.txt"), "to do", "{steps}");
+    }
+}
+
+#[test]
+fn work_of_the_user_comes_back_next_to_new_work() {
+    let (p, _) = with_open_work();
+    p.write("README.md", "# Mine\n");
+    p.git(&["add", "README.md"]);
+    p.git(&["commit", "-qm", "x", "README.md"]);
+    p.write("README.md", "# Mine, and better\n");
+    let (code, out) = p.drive("reset+good nothing", &[]);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(p.read("README.md"), "# Mine, and better\n");
+    // Here the agent wrote its own version of the file, so the copy is the way back.
+    assert!(p.read("src/lib.rs").contains("double"));
+    assert!(p
+        .read("target/rustsure/before-1/src/lib.rs")
+        .contains("MINE"));
+}
+
+#[test]
+fn a_second_run_does_not_overwrite_the_first_copy() {
+    let (p, lib) = with_open_work();
+    for run in 1..=2 {
+        let (_, out) = p.drive("wrong", &["--rounds", "1"]);
+        has(
+            &out,
+            &[&format!("A copy is in target/rustsure/before-{run}")],
+        );
+    }
+    assert_eq!(p.read("target/rustsure/before-1/src/lib.rs"), lib);
+}
+
+/// Without .gitignore the copy must not look like something that the agent did.
+#[test]
+fn the_copy_is_not_taken_for_work() {
+    let p = Project::new();
+    std::fs::remove_file(p.0.join(".gitignore")).unwrap();
+    p.commit();
+    p.write("notes.txt", "to do");
+    let (code, out) = p.drive("nothing", &[]);
+    assert_eq!(code, 3, "{out}");
+    has(&out, &["the agent changed nothing"]);
+}
+
+#[test]
+fn an_agent_that_throws_away_its_work_gets_it_back() {
+    let p = Project::new();
+    let (_, out) = p.drive("wrong stash nothing", &[]);
+    has(&out, &["so it is back:\n    src", "1 passed, 1 failed"]);
+    assert!(p.read("src/lib.rs").contains("double"));
+}
+
+#[test]
+fn a_deleted_repository_is_named() {
+    let p = Project::new();
+    let (code, out) = p.drive("good+delete-git", &[]);
+    assert_eq!(code, 3, "{out}");
+    has(&out, &["deleted or broken the git repository"]);
 }

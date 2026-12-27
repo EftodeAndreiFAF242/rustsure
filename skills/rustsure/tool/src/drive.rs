@@ -5,7 +5,7 @@
 //! small context is enough; the state of the work is in the files.
 
 use crate::audit::counted;
-use crate::best::{files, Best, Quality};
+use crate::best::{self, files, Best, Content, Files, Quality};
 use crate::check::{self, Options};
 use crate::{git, init, record, scan};
 use std::ffi::OsStr;
@@ -31,6 +31,7 @@ pub fn run(root: &Path, plan: &Plan, options: &Options) -> Result<ExitCode, Stri
     // The agent may commit its work, so compare with where it started.
     let base = start(root, options.base.as_deref());
     let tidy = check::formatted(root);
+    best::build_folder(root)?;
     let (advice, languages) = scan::for_prompt(root)?;
     let mut original = record::original(root, plan, &languages)?;
     let task = &with_files(root, plan.task.trim());
@@ -46,8 +47,12 @@ pub fn run(root: &Path, plan: &Plan, options: &Options) -> Result<ExitCode, Stri
     let before = files(root, &git::diff(root, base.as_deref())?);
     let mut last_files = before.clone();
     if !before.is_empty() {
+        let copy = best::copy_for_user(root, &before)?;
         let files = counted(before.len(), "file");
-        println!("note: {files} with changes that are not committed. Commit them first if you want to be able to undo what the agent does.");
+        println!("note: {files} with changes that are not committed. A copy is in {copy}. A commit makes it easier to see and undo what the agent does.");
+        for (path, _) in before.iter().filter(|(_, c)| matches!(c, Content::Big(..))) {
+            println!("      {} is too big for the copy", path.display());
+        }
     }
 
     let mut step = "write";
@@ -61,7 +66,16 @@ pub fn run(root: &Path, plan: &Plan, options: &Options) -> Result<ExitCode, Stri
         let ended_well = ask(root, plan, &prompt)?;
 
         // Models stumble: a broken tool call, or a plan and no work. That is no round.
-        let now = files(root, &git::diff(root, base.as_deref())?);
+        let mut now = files(root, &look(root, base.as_deref())?);
+        let lost = lost(root, base.as_deref(), &before, &last_files, &now);
+        if !lost.is_empty() {
+            println!("\n=== rustsure drive: the agent threw work away that was not committed (git reset, checkout or stash), so it is back:");
+            for (path, _) in &lost {
+                println!("    {}", path.display());
+            }
+            best::write_all(root, &lost)?;
+            now = files(root, &look(root, base.as_deref())?);
+        }
         if now == last_files && !(step == "review" && ended_well) {
             idle += 1;
             let cannot_start = !ended_well && start.elapsed() < Duration::from_secs(10);
@@ -98,7 +112,7 @@ pub fn run(root: &Path, plan: &Plan, options: &Options) -> Result<ExitCode, Stri
         // One round may break something, for example in the middle of a larger change.
         // If the next one, or the end, does not repair it, the best state comes back.
         let quality = Quality::of(code, &report);
-        let diff = git::diff(root, base.as_deref())?;
+        let diff = look(root, base.as_deref())?;
         match &best {
             Some(best) if quality.is_worse_than(best.quality) => {
                 bad_rounds += 1;
@@ -110,7 +124,7 @@ pub fn run(root: &Path, plan: &Plan, options: &Options) -> Result<ExitCode, Stri
                 }
             }
             _ => {
-                best = Some(Best::remember(root, &diff, quality, &report));
+                best = Some(Best::remember(root, &diff, quality, &report)?);
                 bad_rounds = 0;
             }
         }
@@ -136,7 +150,7 @@ pub fn run(root: &Path, plan: &Plan, options: &Options) -> Result<ExitCode, Stri
             );
             last_report = report;
         }
-        last_files = files(root, &git::diff(root, base.as_deref())?);
+        last_files = files(root, &look(root, base.as_deref())?);
         round += 1;
     }
     if let (Some(best), true) = (&best, bad_rounds > 0) {
@@ -170,10 +184,42 @@ fn start(root: &Path, base: Option<&str>) -> Option<String> {
     })
 }
 
+/// What has changed since the start. The agent can break this.
+fn look(root: &Path, base: Option<&str>) -> Result<git::Diff, String> {
+    git::diff(root, base).map_err(|e| match base {
+        Some(_) if git::head(root).is_none() => {
+            "the agent has deleted or broken the git repository of this project (`.git`). \
+             The files are as the agent left them"
+                .into()
+        }
+        _ => e,
+    })
+}
+
+/// Work that `git reset --hard`, `git checkout` or `git stash` threw away in this round.
+/// Nobody can bring back what was never committed. A file that the agent writes new, or
+/// deletes by itself, is its own decision.
+fn lost(root: &Path, base: Option<&str>, before: &Files, last: &Files, now: &Files) -> Files {
+    let in_commit = |path: &Path| base.is_some_and(|b| git::content(root, b, path).is_some());
+    let gone = |(path, content): &&(PathBuf, Content)| {
+        matches!(content, Content::Kept(_)) && !now.iter().any(|(p, _)| p == path)
+    };
+    if !before.iter().chain(last).any(|file| gone(&file)) {
+        return Vec::new();
+    }
+    // Everything went away, and nothing new came. Only files that git does not know stay.
+    let nothing_new = now.iter().all(|file| last.contains(file));
+    if nothing_new && !now.iter().any(|(path, _)| in_commit(path)) {
+        return last.iter().filter(gone).cloned().collect();
+    }
+    let users = before.iter().filter(gone);
+    users.filter(|(path, _)| in_commit(path)).cloned().collect()
+}
+
 fn take_back(root: &Path, best: &Best, base: Option<&str>) -> Result<(), String> {
     println!("\n=== rustsure drive: that made it worse, so the better state from before is back");
     println!("    (the files that were taken back are in target/rustsure/taken-back)");
-    best.restore(root, &git::diff(root, base)?, base)
+    best.restore(root, &look(root, base)?, base)
 }
 
 /// The files that the task names, such as the original of a port. A small model

@@ -109,17 +109,70 @@ pub struct Best {
 }
 
 impl Best {
-    pub fn remember(root: &Path, diff: &Diff, quality: Quality, report: &str) -> Best {
-        Best {
+    pub fn remember(
+        root: &Path,
+        diff: &Diff,
+        quality: Quality,
+        report: &str,
+    ) -> Result<Best, String> {
+        let files = files(root, diff);
+        // Also on the disk, for somebody who stops this program in the middle of a bad round.
+        let copy = root.join(FOLDER).join("best");
+        std::fs::remove_dir_all(&copy).ok();
+        write_all(&copy, &files)?;
+        Ok(Best {
             quality,
             report: report.into(),
-            files: files(root, diff),
-        }
+            files,
+        })
     }
 
     pub fn restore(&self, root: &Path, now: &Diff, base: Option<&str>) -> Result<(), String> {
         restore(root, &self.files, now, base)
     }
+}
+
+/// Where everything goes that is not part of the project.
+const FOLDER: &str = "target/rustsure";
+
+/// Makes the build folder, if this project was never built. Cargo marks it, but only when
+/// cargo itself makes it. Without the mark, the copies in it look like changes.
+pub fn build_folder(root: &Path) -> Result<(), String> {
+    let folder = root.join("target");
+    if folder.exists() {
+        return Ok(());
+    }
+    let mark = "Signature: 8a477f597d28d172789f06886806bc55\n";
+    std::fs::create_dir_all(&folder)
+        .and_then(|()| std::fs::write(folder.join("CACHEDIR.TAG"), mark))
+        .map_err(|e| format!("could not make {}: {e}", folder.display()))
+}
+
+fn write(file: &Path, content: &[u8]) -> Result<(), String> {
+    // The folder may be gone as well.
+    let folder = file.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(folder)
+        .and_then(|()| std::fs::write(file, content))
+        .map_err(|e| format!("could not write {}: {e}", file.display()))
+}
+
+pub fn write_all(folder: &Path, files: &Files) -> Result<(), String> {
+    for (path, content) in files {
+        if let Content::Kept(content) = content {
+            write(&folder.join(path), content)?;
+        }
+    }
+    Ok(())
+}
+
+/// Copies what the user has not committed. Every run gets a folder of its own, because the
+/// copy of the last one may be the only one. Returns its name.
+pub fn copy_for_user(root: &Path, files: &Files) -> Result<String, String> {
+    let names = (1..).map(|n| format!("{FOLDER}/before-{n}"));
+    let mut free = names.skip_while(|name| root.join(name).exists());
+    let name = free.next().unwrap_or_default();
+    write_all(&root.join(&name), files)?;
+    Ok(name)
 }
 
 /// Brings the files back. What is there now moves to `target/rustsure/taken-back`.
@@ -140,16 +193,12 @@ fn restore(root: &Path, wanted: &Files, now: &Diff, base: Option<&str>) -> Resul
             continue;
         }
         if current != Content::Missing {
-            let copy = root.join("target/rustsure/taken-back").join(path);
+            let copy = root.join(FOLDER).join("taken-back").join(path);
             std::fs::create_dir_all(copy.parent().unwrap_or(root)).map_err(failed)?;
             std::fs::copy(&file, copy).map_err(failed)?;
         }
         match content {
-            Content::Kept(content) => {
-                // The folder may be gone as well.
-                std::fs::create_dir_all(file.parent().unwrap_or(root)).map_err(failed)?;
-                std::fs::write(&file, content).map_err(failed)?;
-            }
+            Content::Kept(content) => write(&file, &content)?,
             _ => std::fs::remove_file(&file).map_err(failed)?,
         }
     }
