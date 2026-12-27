@@ -19,8 +19,9 @@ if [ "$COMMAND" = audit ]; then
   if [ -n "$toolchain" ]; then export RUSTUP_TOOLCHAIN=${toolchain%% *}; fi
 fi
 
-# xargs knows quotes. A backslash is part of a Windows path here.
-words=$(xargs -n1 printf '%s\n' <<< "${ARGS//\\/\\\\}")
+# xargs knows quotes. A backslash is part of a Windows path here. The words are printed by
+# bash, because the program `printf` of Ubuntu 26.04 leaves out a `--`.
+words=$(xargs -n1 "$BASH" -c 'printf "%s\n" "$1"' word <<< "${ARGS//\\/\\\\}")
 extra=()
 dir=.
 last=
