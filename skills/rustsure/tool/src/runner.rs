@@ -98,12 +98,21 @@ struct Tape {
     programs: Vec<(String, usize)>,
     /// None while cargo compiles.
     last_sign: Option<Instant>,
+    /// Documentation is being compiled, and `stdout` had this length when that began.
+    docs: Option<usize>,
 }
 
 impl Tape {
     fn add(&mut self, is_stdout: bool, bytes: &[u8]) {
         if is_stdout {
             self.stdout.extend_from_slice(bytes);
+            if let Some(from) = self.docs {
+                // The last output of the program before can arrive only now.
+                if !tests_are_running(&String::from_utf8_lossy(&self.stdout[from..])) {
+                    return;
+                }
+                self.docs = None;
+            }
             // Tests that take over 60 s are named. That is no sign of progress.
             let text = String::from_utf8_lossy(bytes);
             let mut lines = text.lines().filter(|line| !line.trim().is_empty());
@@ -120,7 +129,9 @@ impl Tape {
             self.read += length + 1;
             if let Some(name) = program {
                 // Documentation is compiled first, and that can take long.
-                self.last_sign = (!name.starts_with(DOC_TESTS)).then(Instant::now);
+                let is_docs = name.starts_with(DOC_TESTS);
+                self.last_sign = (!is_docs).then(Instant::now);
+                self.docs = is_docs.then_some(self.stdout.len());
                 self.programs.push((name, self.stdout.len()));
             }
         }
@@ -277,6 +288,13 @@ impl Log {
 
 fn is_result(line: &str) -> bool {
     line.starts_with("test result:")
+}
+
+/// Is there a `running 3 tests` without its `test result:`?
+fn tests_are_running(text: &str) -> bool {
+    let mut lines = text.lines().rev();
+    let last = lines.find(|line| start(line).is_some() || is_result(line));
+    last.is_some_and(|line| !is_result(line))
 }
 
 /// The number in front of this word: `test result: ok. 5 passed; 0 failed; ...`
@@ -495,6 +513,34 @@ mod tests {
         // Documentation is compiled before its tests run.
         tape.add(false, b"   Doc-tests demo\n");
         assert!(tape.last_sign.is_none());
+    }
+
+    #[test]
+    fn late_output_does_not_start_the_clock_of_the_documentation() {
+        let mut tape = Tape::default();
+        for (is_stdout, text) in [
+            FILE,
+            (false, "   Doc-tests demo\n"),
+            // All of this is from the program before.
+            (true, "test a ... ok\n\ntest result: ok. 1 passed;\n"),
+            GOOD,
+        ] {
+            tape.add(is_stdout, text.as_bytes());
+        }
+        assert!(tape.last_sign.is_none());
+        // Now its own tests begin, and one of them can hang.
+        tape.add(true, b"\nrunning 2 te");
+        assert!(tape.last_sign.is_none());
+        tape.add(true, b"sts\n");
+        let first = tape.last_sign;
+        assert!(first.is_some());
+        std::thread::sleep(Duration::from_millis(20));
+        tape.add(true, b"test src/lib.rs - half (line 1) ... ok\n");
+        assert!(tape.last_sign > first);
+        // The next program has a clock from its first moment.
+        tape.add(false, b"   Doc-tests other\n");
+        tape.add(false, FILE.1.as_bytes());
+        assert!(tape.last_sign.is_some());
     }
 
     /// Prints a line and then waits, as itself or through a program that it starts.
