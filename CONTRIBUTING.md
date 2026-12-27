@@ -6,7 +6,7 @@ Small, tested changes are welcome.
 
 1. Add the case to `bench/planted/cases.py`, under `BAD` or `GOOD`.
 2. Run `python bench/planted/run.py` and see it fail.
-3. Fix `skills/rustsure/tool/src/audit.rs` and add a unit test.
+3. Fix the rule in `skills/rustsure/tool/src/audit.rs` or `src/audit/`, and add a unit test.
 4. Run the planted cases again. A new rule must not stop any `GOOD` change.
 
 False alarms cost more than misses: people switch off a tool that cries wolf.

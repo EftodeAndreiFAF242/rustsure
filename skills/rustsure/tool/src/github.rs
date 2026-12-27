@@ -22,7 +22,9 @@ const SHOWN: usize = 10;
 pub fn print(root: &Path, marks: &[Mark]) {
     let folder = git::folder(root);
     for blocks in [true, false] {
-        let same: Vec<&Mark> = marks.iter().filter(|m| m.blocks == blocks).collect();
+        // An error in a dependency has a full path. There is no such file on GitHub.
+        let shown = marks.iter().filter(|m| !Path::new(&m.file).is_absolute());
+        let same: Vec<&Mark> = shown.filter(|m| m.blocks == blocks).collect();
         for mark in same.iter().take(SHOWN) {
             println!("{}", command(&folder, mark));
         }

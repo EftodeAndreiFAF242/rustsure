@@ -76,7 +76,7 @@ def run(name, original, calls, traps, command, keep=True):
     assert len(records) == done.stdout.count(" => "), "every line has to be there for the test writer too"
     missing = [trap for trap in traps if trap not in done.stdout]
     assert not missing, f"{name}: not found: {missing}\n{done.stdout}"
-    assert done.stdout.count("wiped") == 1, f"{name}: once() has to call exactly once"
+    assert (done.stdout + done.stderr).count("wiped") == 1, f"{name}: once() has to call exactly once"
     print(f"ok  original{name}{'' if keep else ' without its first line'}: {len(traps)} traps found, {done.stdout.count(' => ')} calls")
 
 
@@ -102,3 +102,33 @@ run(".ts", TYPESCRIPT, TYPESCRIPT_CALLS, TYPESCRIPT_TRAPS, NODE)
 run(".ts", TYPESCRIPT, TYPESCRIPT_CALLS, TYPESCRIPT_TRAPS, NODE, keep=False)
 refused(".py", "def add(a, b): return a + b\n", 'show("add", add, 1, 2, 3)\n', "add takes 2 argument(s), but here it gets 3", [sys.executable, "-X", "utf8"])
 refused(".ts", "const add = (a: number, b: number) => a + b;\n", 'show("add", add, 1, 2, 3);\n', "add takes 2 argument(s), but here it gets 3", NODE)
+
+# Node 26 can only take types away. What the recorder writes out itself has to do the same as the "transform" of Node 22 to 25.
+WRITTEN_OUT = r"""
+const module = require("node:module");
+const code = module.stripTypeScriptTypes(require("node:fs").readFileSync(process.argv[1], "utf8"));
+const writtenOut = new Function(code.slice(code.indexOf("const TEXTS"), code.indexOf("/** `import { Line }")) + "; return writtenOut;")();
+const cases = [
+  "enum L { Low, High }\nout(L);",
+  "enum L { A = 3, B, C = 'x', 'd-e' = 9, F }\nout(L);",
+  "const n = 4;\nenum P { Read = 1 << 0, Write = 1 << 1, Both = Read | Write, Odd = n, Neg = -1, More = P.Read + 5 }\nout(P);",
+  "enum L { // the {first}\n  A, // one, two\n  /* B */ C = \"a, } b\", // last\n}\nout(L);",
+  "function f() { const enum L { A, B } return L.B; }\nout(f(), 'enum X { A }');",
+  "class A { constructor(public cb: (a: number, b: { c: number }) => number = (a, b) => a, private m: Map<string, number> = new Map()) {} }\nout(new A().cb(3, { c: 1 }), Object.keys(new A()));",
+  "class A { constructor(protected a: number) {} }\nclass B extends A { constructor(a: number, public b: string) { super(a + (1)); this.b += '!'; } }\nout({ ...new B(1, 'x') });",
+  "class A { constructor(a: number); constructor(a: string); constructor(public a: any) {} }\nout({ ...new A('q') });",
+  "enum E { A }\nconst r = 'https://a'.replace(/^https?:\\/\\//, ''); const q = 'a\"b'.replace(/\"/g, '{');\nout(E, r, q);",
+  "class A { constructor(\n    private readonly a: number, // the first\n    public b: string,\n  ) {\n    out(this.a, this.b);\n  }\n}\nnew A(1, 'b');",
+];
+const run = (code) => { const got = []; new Function("out", code)((...all) => got.push(all)); return JSON.stringify(got); };
+try { module.stripTypeScriptTypes("", { mode: "transform" }); } catch { console.log("not compared, this Node has no transform"); process.exit(); }
+for (const code of cases) {
+  const own = module.stripTypeScriptTypes(writtenOut(code));
+  const same = run(own) === run(module.stripTypeScriptTypes(code, { mode: "transform" })) && own.split("\n").length === code.split("\n").length;
+  if (!same) throw new Error("not the same:\n" + code + "\n\n" + own);
+}
+console.log(`${cases.length} the same as in Node`);
+"""
+done = subprocess.run(["node", "--no-warnings", "-e", WRITTEN_OUT, str(SCRIPTS / "recorder.ts")], capture_output=True, encoding="utf-8", timeout=60)
+assert done.returncode == 0, done.stderr
+print("ok  recorder.ts: enums and constructors,", done.stdout.strip())

@@ -2,15 +2,17 @@
 //! enough for an agent to read in full.
 
 use crate::audit::{self, counted, Level};
-use crate::git::{self, Diff};
+use crate::format::{self, Found};
+use crate::git::{self, Change, Diff};
 use crate::github::{self, Mark};
 use crate::json::Json;
-use std::collections::BTreeSet;
-use std::io::{BufRead, BufReader, Read};
-use std::path::Path;
-use std::process::{Child, Command, ExitCode, Output, Stdio};
-use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use crate::lex;
+pub use crate::runner::kill_tree;
+use crate::runner::{self, End, Log};
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+use std::time::Duration;
 
 pub struct Options {
     pub base: Option<String>,
@@ -30,6 +32,7 @@ const MAX_GROUPS: usize = 6;
 const MAX_RENDERED_LINES: usize = 24;
 const MAX_FAILED_TESTS: usize = 5;
 const MAX_WARNINGS: usize = 15;
+const MAX_FILES: usize = 8;
 
 /// Lints that catch what agents get wrong and default clippy lets through. They
 /// are reported on changed lines only, so old code stays quiet.
@@ -67,6 +70,14 @@ struct Diagnostic {
     file: String,
     line: usize,
     end: usize,
+    /// Other lines that this is about: the `.await` under a lock.
+    also: Vec<usize>,
+    /// The first line, as it stands in the file.
+    source: String,
+    /// The Cargo.toml of its package.
+    manifest: String,
+    /// The benchmark that this is about, if it is about one.
+    bench: Option<String>,
     rendered: String,
     help: Option<String>,
     edits: Vec<Edit>,
@@ -96,10 +107,11 @@ fn stages(root: &Path, options: &Options, marks: &mut Vec<Mark>) -> Result<Verdi
     if diff.changes.is_empty() {
         println!("note: nothing changed. To judge committed work, pass --base <branch>.");
     }
+    note_outside(root, options);
 
     let mut failed = false;
     if !options.fast {
-        failed |= !format_stage(root)?;
+        failed |= !format_stage(root, options, &diff)?;
     }
     let compiles = match lint_stage(root, options, &diff, marks)? {
         Lint::Clean => true,
@@ -126,13 +138,22 @@ fn stages(root: &Path, options: &Options, marks: &mut Vec<Mark>) -> Result<Verdi
             Verdict::Incomplete
         });
     }
-    let tests = test_stage(root, options, marks)?;
+    let tests = test_stage(root, options, &diff, marks)?;
     Ok(match tests {
         _ if failed => Verdict::Fail,
         Tests::Failed => Verdict::Fail,
         Tests::NoneRan if !options.allow_no_tests => Verdict::Unproven,
         _ => Verdict::Pass,
     })
+}
+
+/// A change next to the project is not judged. Nobody should have to guess that.
+fn note_outside(root: &Path, options: &Options) {
+    let files = git::outside(root, options.base.as_deref());
+    if let Some(first) = files.first() {
+        let count = counted(files.len(), "changed Rust file");
+        println!("note: {count} outside of this project not judged, for example {first}. Run it there too (--dir).");
+    }
 }
 
 enum Verdict {
@@ -167,24 +188,40 @@ fn rustc_version(root: &Path) -> String {
         .unwrap_or_else(|| "rustc not found".into())
 }
 
-fn format_stage(root: &Path) -> Result<bool, String> {
-    let out = Command::new("cargo")
-        .args(["fmt", "--all", "--check", "--", "-l"])
-        .current_dir(root)
-        .output()
-        .map_err(|e| format!("could not run cargo fmt: {e}"))?;
-    if out.status.success() {
-        println!("  ok    fmt");
-        return Ok(true);
+fn format_stage(root: &Path, options: &Options, diff: &Diff) -> Result<bool, String> {
+    let ignored = |old: usize| match old {
+        0 => String::new(),
+        _ => format!(
+            " ({} not formatted before, ignored)",
+            counted(old, "old file")
+        ),
+    };
+    match format::look(root, options.base.as_deref(), diff)? {
+        Found::Fine(old) => println!("  ok    fmt{}", ignored(old)),
+        Found::Unknown(why) => println!("  skip  fmt     {why}"),
+        Found::Badly { old: 0, .. } => {
+            println!("  FAIL  fmt     run `cargo fmt --all`");
+            return Ok(false);
+        }
+        Found::Badly {
+            files,
+            old,
+            edition,
+        } => {
+            // Formatting everything would bury the change under old code.
+            let more = files.len().saturating_sub(MAX_FILES);
+            let more = if more > 0 {
+                format!(" and {more} more")
+            } else {
+                String::new()
+            };
+            let shown: Vec<&str> = files.iter().take(MAX_FILES).map(String::as_str).collect();
+            println!("  FAIL  fmt     {}{more}{}", shown.join(", "), ignored(old));
+            println!("        `rustfmt --edition {edition} <file>` formats a file and the modules that it declares. `cargo fmt --all` would also change the old ones.");
+            return Ok(false);
+        }
     }
-    let err = String::from_utf8_lossy(&out.stderr);
-    if err.contains("is not installed") {
-        println!("  skip  fmt     rustfmt is not installed (rustup component add rustfmt)");
-        return Ok(true);
-    }
-    println!("  FAIL  fmt     run `cargo fmt --all`");
-    // A file that does not parse shows up again in the lint stage, in full.
-    Ok(false)
+    Ok(true)
 }
 
 enum Lint {
@@ -193,29 +230,143 @@ enum Lint {
     Broken,
 }
 
-/// Runs Clippy, or the compiler if there is no Clippy. True if it is there.
-fn lint(root: &Path, options: &Options) -> Result<(bool, Output), String> {
+struct Linted {
+    has_clippy: bool,
+    found: Vec<Diagnostic>,
+    /// It compiles.
+    ok: bool,
+    /// Benchmarks that only a nightly compiler takes.
+    left_out: usize,
+    /// What cargo said, and the errors that have no place in the code.
+    said: String,
+}
+
+/// Runs Clippy, or the compiler if there is no Clippy.
+fn lint(root: &Path, options: &Options, diff: &Diff) -> Result<Linted, String> {
     let has_clippy = Command::new("cargo")
         .args(["clippy", "--version"])
         .current_dir(root)
         .output()
         .is_ok_and(|o| o.status.success());
-    let mut command = Command::new("cargo");
-    command
-        .arg(if has_clippy { "clippy" } else { "check" })
-        .args(["--workspace", "--all-targets", "--message-format=json"])
-        .args(&options.cargo_args)
-        .current_dir(root);
-    if has_clippy {
-        command.arg("--");
-        for lint in EXTRA_LINTS {
-            command.args(["-W", lint]);
+    let mut args = cargo_args(&options.cargo_args, false);
+    let run = |args: &[String], more: &[&str]| {
+        let mut command = Command::new("cargo");
+        command
+            .arg(if has_clippy { "clippy" } else { "check" })
+            .args(args)
+            .arg("--message-format=json")
+            .args(more)
+            .current_dir(root);
+        if has_clippy {
+            command.arg("--");
+            for lint in EXTRA_LINTS {
+                command.args(["-W", lint]);
+            }
+            // Where warnings are errors, an old one would stop the build, and then
+            // nothing behind it is checked.
+            command.args(["--cap-lints", "warn"]);
+        }
+        command
+            .output()
+            .map_err(|e| format!("could not run cargo: {e}"))
+    };
+    let mut out = run(&args, &[])?;
+    let mut found = diagnostics(&String::from_utf8_lossy(&out.stdout));
+
+    // A small chip has no way to run tests, so only the code itself can be checked.
+    if found.iter().any(|d| is_without_tests(&d.rendered)) {
+        args.retain(|arg| arg != "--all-targets");
+        out = run(&args, &[])?;
+        found = diagnostics(&String::from_utf8_lossy(&out.stdout));
+    }
+
+    // `cargo test` does not build the benchmarks, so one that needs a nightly compiler
+    // is normal in a project that is fine. Cargo stops at it, so ask for the rest.
+    let nightly = |d: &Diagnostic| d.code == "E0554" && !is_new(diff, d);
+    let benches = found.iter().filter(|d| nightly(d));
+    if benches.filter(|d| d.bench.is_some()).count() > 0 {
+        let rest = run(&args, &["--keep-going"])?;
+        if !rest.stdout.is_empty() {
+            out = rest;
+            found = diagnostics(&String::from_utf8_lossy(&out.stdout));
         }
     }
-    let out = command
-        .output()
-        .map_err(|e| format!("could not run cargo: {e}"))?;
-    Ok((has_clippy, out))
+    let benches = found.iter().filter(|d| nightly(d));
+    let left_out: BTreeSet<String> = benches.filter_map(|d| d.bench.clone()).collect();
+    found.retain(|d| !d.bench.as_ref().is_some_and(|b| left_out.contains(b)));
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let without_place = without_place(&stdout);
+    let explained = !left_out.is_empty() || found.iter().any(|d| d.is_error && d.is_lint());
+    Ok(Linted {
+        has_clippy,
+        ok: !found.iter().any(|d| d.is_error && !d.is_lint())
+            && (out.status.success() || explained && without_place.is_empty()),
+        left_out: left_out.len(),
+        said: String::from_utf8_lossy(&out.stderr).into_owned() + &without_place,
+        found,
+    })
+}
+
+/// Does this say that the target has no `test` crate?
+fn is_without_tests(text: &str) -> bool {
+    text.contains("error[E0463]: can't find crate for `test`")
+}
+
+/// What the user wants from cargo, in the form that the command takes. Clippy knows no
+/// names of tests, and nothing about how they run.
+fn cargo_args(wanted: &[String], for_tests: bool) -> Vec<String> {
+    const TAKE_A_VALUE: &[&str] = &[
+        "-p",
+        "--package",
+        "--exclude",
+        "-F",
+        "--features",
+        "--target",
+        "--target-dir",
+        "--profile",
+        "--bin",
+        "--example",
+        "--test",
+        "--bench",
+        "-j",
+        "--jobs",
+        "--config",
+        "-Z",
+        "--manifest-path",
+        "--color",
+    ];
+    const ONLY_FOR_TESTS: &[&str] = &["--doc", "--no-run", "--no-fail-fast"];
+    // What comes after a second `--` is for the test programs.
+    let options = || wanted.iter().take_while(|arg| *arg != "--");
+    let has = |names: &[&str]| {
+        let is_one = |arg: &String| names.iter().any(|name| arg.split('=').next() == Some(name));
+        options().any(is_one)
+    };
+    let mut args = Vec::new();
+    let mut add = |name: &str, unless: &[&str]| {
+        if !has(unless) {
+            args.push(name.to_string());
+        }
+    };
+    if !options().any(|arg| arg.starts_with("-p")) {
+        add("--workspace", &["--workspace", "--all", "--package"]);
+    }
+    if for_tests {
+        add("--no-fail-fast", &["--no-fail-fast"]);
+        args.extend_from_slice(wanted);
+        return args;
+    }
+    add("--all-targets", &["--all-targets"]);
+    let mut is_value = false;
+    for arg in options() {
+        let is_name = !arg.starts_with('-') && !is_value;
+        is_value = TAKE_A_VALUE.contains(&arg.as_str());
+        if !is_name && !ONLY_FOR_TESTS.contains(&arg.as_str()) {
+            args.push(arg.clone());
+        }
+    }
+    args
 }
 
 pub fn format(root: &Path) -> Result<(), String> {
@@ -238,25 +389,44 @@ pub fn formatted(root: &Path) -> bool {
 /// Applies the corrections that Clippy marks as safe, only on changed lines.
 /// One can lead to the next, for example an import that is no longer used.
 pub fn fix(root: &Path, options: &Options) -> Result<(), String> {
+    const ROUNDS: usize = 5;
     let tidy = formatted(root);
     let mut count = 0;
-    for _ in 0..4 {
+    let mut last: Option<(usize, Vec<Before>)> = None;
+    let mut only_clippy = false;
+    for round in 0..=ROUNDS {
         let diff = git::diff(root, options.base.as_deref())?;
-        let (_, out) = lint(root, options)?;
-        let mut found = diagnostics(&String::from_utf8_lossy(&out.stdout));
-        if found
-            .iter()
-            .any(|d| d.is_error && !d.code.starts_with("clippy::"))
-        {
-            break; // it does not compile, so nothing is certain
+        let linted = lint(root, options, &diff)?;
+        if !linted.ok {
+            // The code did not compile, or it does not any more: an import can look
+            // unused, and the tests need it. Then the last round is taken back.
+            let Some((applied, files)) = last.take() else {
+                break;
+            };
+            count -= applied;
+            for (path, bytes) in files {
+                let failed = |e| format!("could not restore {}: {e}", path.display());
+                std::fs::write(&path, bytes).map_err(failed)?;
+            }
+            if only_clippy {
+                break;
+            }
+            only_clippy = true;
+            continue;
         }
-        found.retain(|d| is_new(&diff, d));
-        let edits: Vec<&[Edit]> = found.iter().map(|d| &*d.edits).collect();
-        let applied = apply(root, &edits)?;
-        count += applied;
+        if round == ROUNDS {
+            break; // the last corrections are checked now
+        }
+        let (mut found, _) = split(root, &diff, linted.found);
+        found.retain(|d| !only_clippy || d.code.starts_with("clippy::"));
+        let edits = found.iter().map(|d| &*d.edits);
+        let edits: Vec<&[Edit]> = edits.filter(|e| only_changed_lines(&diff, e)).collect();
+        let (applied, files) = apply(root, &edits)?;
         if applied == 0 {
             break;
         }
+        count += applied;
+        last = Some((applied, files));
     }
     if count > 0 {
         if tidy {
@@ -272,13 +442,26 @@ pub fn fix(root: &Path, options: &Options) -> Result<(), String> {
 #[derive(Clone, PartialEq, Debug)]
 struct Edit {
     file: String,
+    /// The first and the last line of the piece.
+    lines: (usize, usize),
     start: usize,
     end: usize,
     text: String,
 }
 
+/// A correction can reach further than the warning: the end of an old block.
+fn only_changed_lines(diff: &Diff, edits: &[Edit]) -> bool {
+    edits.iter().all(|edit| {
+        let change = change_of(diff, &edit.file);
+        change.is_some_and(|c| (edit.lines.0..=edit.lines.1).all(|line| c.touches(line)))
+    })
+}
+
+/// A file as it was.
+type Before = (PathBuf, Vec<u8>);
+
 /// Every group is applied as a whole, or not at all if it touches another one.
-fn apply(root: &Path, groups: &[&[Edit]]) -> Result<usize, String> {
+fn apply(root: &Path, groups: &[&[Edit]]) -> Result<(usize, Vec<Before>), String> {
     let mut chosen: Vec<&Edit> = Vec::new();
     let mut count = 0;
     for group in groups.iter().filter(|group| !group.is_empty()) {
@@ -291,19 +474,24 @@ fn apply(root: &Path, groups: &[&[Edit]]) -> Result<usize, String> {
     // From the end to the start, so that the positions before stay right.
     chosen.sort_by_key(|edit| std::cmp::Reverse(edit.start));
     let files: BTreeSet<&str> = chosen.iter().map(|edit| edit.file.as_str()).collect();
+    let (mut before, mut after) = (Vec::new(), Vec::new());
     for name in files {
         let path = root.join(name);
-        let failed = |e: std::io::Error| format!("could not correct {name}: {e}");
-        let mut bytes = std::fs::read(&path).map_err(failed)?;
+        let mut bytes = std::fs::read(&path).map_err(|e| format!("could not read {name}: {e}"))?;
+        before.push((path, bytes.clone()));
         for edit in chosen.iter().filter(|edit| edit.file == name) {
             if edit.start > edit.end || edit.end > bytes.len() {
-                return Ok(0); // the file is not the one that Clippy has seen
+                return Ok((0, Vec::new())); // the file is not the one that Clippy has seen
             }
             bytes.splice(edit.start..edit.end, edit.text.bytes());
         }
-        std::fs::write(&path, bytes).map_err(failed)?;
+        after.push(bytes);
     }
-    Ok(count)
+    for ((path, _), bytes) in before.iter().zip(after) {
+        let failed = |e| format!("could not correct {}: {e}", path.display());
+        std::fs::write(path, bytes).map_err(failed)?;
+    }
+    Ok((count, before))
 }
 
 /// The correction, if there is exactly one and Clippy is sure of it.
@@ -322,8 +510,12 @@ fn edits(message: &Json) -> Vec<Edit> {
             return None;
         };
         let in_macro = !matches!(span.get("expansion"), Json::Null);
+        let (first, last) = (span.get("line_start").line(), span.get("line_end").line());
+        // A piece that ends before the first character of a line has nothing of it.
+        let ends_before = last > first && span.get("column_end").line() == 1;
         (sure && !in_macro).then(|| Edit {
-            file: span.get("file_name").str().replace('\\', "/"),
+            file: file_name(span),
+            lines: (first, last - usize::from(ends_before)),
             start: span.get("byte_start").line(),
             end: span.get("byte_end").line(),
             text: text.clone(),
@@ -334,6 +526,13 @@ fn edits(message: &Json) -> Vec<Edit> {
 }
 
 impl Diagnostic {
+    /// The compiler numbers its own errors. Lints have names, also when a project turns
+    /// them into errors.
+    fn is_lint(&self) -> bool {
+        let number = self.code.strip_prefix('E').unwrap_or("x");
+        !self.code.is_empty() && !number.bytes().all(|b| b.is_ascii_digit())
+    }
+
     fn mark(&self) -> Mark {
         let help = self.help.iter().map(|help| format!("\nhelp: {help}"));
         Mark {
@@ -352,13 +551,11 @@ fn lint_stage(
     diff: &Diff,
     marks: &mut Vec<Mark>,
 ) -> Result<Lint, String> {
-    let (has_clippy, out) = lint(root, options)?;
-    let all = diagnostics(&String::from_utf8_lossy(&out.stdout));
-    // A project can turn a lint into an error. The code compiles all the same.
-    let only_a_lint = |d: &Diagnostic| d.code.starts_with("clippy::");
-    let stopped_by_lint = all.iter().any(|d| d.is_error && only_a_lint(d));
-    let (errors, warnings): (Vec<_>, Vec<_>) =
-        all.into_iter().partition(|d| d.is_error && !only_a_lint(d));
+    let linted = lint(root, options, diff)?;
+    let (errors, warnings): (Vec<_>, Vec<_>) = linted
+        .found
+        .into_iter()
+        .partition(|d| d.is_error && !d.is_lint());
 
     if !errors.is_empty() {
         println!("  FAIL  lint    {}", counted(errors.len(), "error"));
@@ -366,24 +563,26 @@ fn lint_stage(
         marks.extend(errors.iter().map(Diagnostic::mark));
         return Ok(Lint::Broken);
     }
-    if !out.status.success() && !stopped_by_lint {
+    if !linted.ok {
         // Not a code error: a broken manifest, a missing dependency, a failed build script.
         println!("  FAIL  build   cargo stopped before compiling this project");
-        print_tail(&String::from_utf8_lossy(&out.stderr), 20);
+        print_tail(&without_progress(&linted.said), 20);
         return Ok(Lint::Broken);
     }
 
-    let warnings = warnings.into_iter().filter(|w| !float_to_int(&w.message));
-    let (new, old): (Vec<_>, Vec<_>) = warnings.partition(|w| is_new(diff, w));
+    let (new, old) = split(root, diff, warnings);
     let ignored = if old.is_empty() {
         String::new()
     } else {
         format!(" ({} on lines you did not touch, ignored)", old.len())
     };
-    let tool = if has_clippy {
-        ""
+    let tool = if !linted.has_clippy {
+        " (clippy is not installed: rustup component add clippy)".into()
+    } else if linted.left_out > 0 {
+        let benches = counted(linted.left_out, "benchmark");
+        format!(" ({benches} for a nightly compiler left out)")
     } else {
-        " (clippy is not installed: rustup component add clippy)"
+        String::new()
     };
     if new.is_empty() {
         println!("  ok    lint    0 new warnings{ignored}{tool}");
@@ -415,11 +614,87 @@ fn float_to_int(message: &str) -> bool {
         .is_some_and(|to| to.starts_with(['i', 'u']))
 }
 
+fn change_of<'a>(diff: &'a Diff, file: &str) -> Option<&'a Change> {
+    let same = |c: &&Change| c.path.to_string_lossy().replace('\\', "/") == file;
+    diff.changes.iter().find(same)
+}
+
 fn is_new(diff: &Diff, w: &Diagnostic) -> bool {
-    diff.changes.iter().any(|c| {
-        c.path.to_string_lossy().replace('\\', "/") == w.file
-            && (w.line..=w.end).any(|line| c.touches(line))
+    let Some(change) = change_of(diff, &w.file) else {
+        return false;
+    };
+    if w.also.iter().any(|line| change.touches(*line)) {
+        return true;
+    }
+    // What Clippy says about a whole block was mostly true before a line in the middle
+    // of it changed.
+    if w.code.starts_with("clippy::") {
+        return change.touches(w.line) || change.touches(w.end);
+    }
+    (w.line..=w.end).any(|line| change.touches(line))
+}
+
+/// Splits the warnings into those of this change and the old ones.
+fn split(
+    root: &Path,
+    diff: &Diff,
+    warnings: Vec<Diagnostic>,
+) -> (Vec<Diagnostic>, Vec<Diagnostic>) {
+    // A line that went away and is now somewhere else was moved, for example with its
+    // whole file. It is as old as before. Every old line counts once.
+    let mut gone: HashMap<&str, usize> = HashMap::new();
+    let rust = diff.changes.iter().filter(|c| c.has_extension("rs"));
+    for line in rust.flat_map(|c| &c.removed) {
+        *gone.entry(line.trim()).or_default() += 1;
+    }
+    let mut moved: HashMap<(String, usize), bool> = HashMap::new();
+    let mut allowed: HashMap<String, Vec<String>> = HashMap::new();
+    let root = root.join("Cargo.toml").to_string_lossy().into_owned();
+
+    let warnings = warnings.into_iter().filter(|w| !float_to_int(&w.message));
+    warnings.partition(|w| {
+        if !is_new(diff, w) {
+            return false;
+        }
+        // The lints that are switched on here must not overrule the project.
+        let mut allows = |manifest: &String| {
+            let read = || std::fs::read_to_string(manifest).unwrap_or_default();
+            let lints = allowed.entry(manifest.clone());
+            lints
+                .or_insert_with(|| allowed_lints(&read()))
+                .contains(&w.code)
+        };
+        if EXTRA_LINTS.contains(&w.code.as_str()) && (allows(&w.manifest) || allows(&root)) {
+            return false;
+        }
+        let place = (w.file.clone(), w.line);
+        !*moved.entry(place).or_insert_with(|| {
+            let left = gone.get_mut(w.source.trim()).filter(|n| **n > 0);
+            left.map(|n| *n -= 1).is_some()
+        })
     })
+}
+
+/// The lints of Clippy that a Cargo.toml switches off, for the package or the workspace.
+fn allowed_lints(manifest: &str) -> Vec<String> {
+    let mut section = "";
+    let mut lints = Vec::new();
+    for line in manifest.lines().map(str::trim) {
+        if let Some(name) = line.strip_prefix('[') {
+            section = name.trim_end_matches(']');
+            section = section.strip_prefix("workspace.").unwrap_or(section);
+        } else if let Some((key, value)) = line.split_once('=') {
+            let key = key.trim();
+            let name = match section {
+                "lints.clippy" => Some(key),
+                "lints" => key.strip_prefix("clippy."),
+                _ => None,
+            };
+            let name = name.filter(|_| value.contains("\"allow\""));
+            lints.extend(name.map(|name| format!("clippy::{name}")));
+        }
+    }
+    lints
 }
 
 /// The first piece of advice that says how to fix it, with the new code if it is short.
@@ -459,13 +734,28 @@ fn diagnostics(stdout: &str) -> Vec<Diagnostic> {
             .find(|s| s.get("is_primary").is_true());
         // "aborting due to 2 previous errors" and "3 warnings emitted" have no place.
         let Some(span) = span else { continue };
+        let code = m.get("code").get("code").str();
+        let target = message.get("target");
+        let is_bench = target.get("kind").list().iter().any(|k| k.str() == "bench");
+        let package = message.get("package_id").str();
+        let source = span.get("text").list().first().unwrap_or(&Json::Null);
         let d = Diagnostic {
             is_error: level != "warning",
-            code: m.get("code").get("code").str().to_string(),
+            code: code.to_string(),
             message: m.get("message").str().lines().next().unwrap_or("").into(),
-            file: span.get("file_name").str().replace('\\', "/"),
+            file: file_name(span),
             line: span.get("line_start").line(),
             end: span.get("line_end").line(),
+            also: if code.starts_with("clippy::await_holding") {
+                let notes = m.get("children").list().iter();
+                let places = notes.flat_map(|note| note.get("spans").list());
+                places.map(|span| span.get("line_start").line()).collect()
+            } else {
+                Vec::new()
+            },
+            source: source.get("text").str().into(),
+            manifest: message.get("manifest_path").str().into(),
+            bench: is_bench.then(|| format!("{package} {}", target.get("name").str())),
             rendered: m.get("rendered").str().into(),
             help: help(m),
             edits: edits(m),
@@ -476,6 +766,39 @@ fn diagnostics(stdout: &str) -> Vec<Diagnostic> {
         }
     }
     found
+}
+
+/// The errors that are not about a line of code: a linker that fails, a target that is
+/// not installed.
+fn without_place(stdout: &str) -> String {
+    let mut text = String::new();
+    for message in stdout.lines().filter_map(Json::parse) {
+        let m = message.get("message");
+        let rendered = m.get("rendered").str();
+        // "aborting due to 2 previous errors" says nothing new.
+        let is_summary = m.get("message").str().starts_with("aborting due to");
+        let is_error = m.get("level").str().starts_with("error");
+        if is_error && m.get("spans").list().is_empty() && !is_summary && !text.contains(rendered) {
+            text += rendered;
+        }
+    }
+    text
+}
+
+/// The file as git names it. A module with a path of its own comes as `src/../shared/a.rs`.
+fn file_name(span: &Json) -> String {
+    let name = span.get("file_name").str().replace('\\', "/");
+    let mut parts: Vec<&str> = Vec::new();
+    for part in name.split('/') {
+        match part {
+            "." => {}
+            ".." if parts.last().is_some_and(|last| !matches!(*last, ".." | "")) => {
+                parts.pop();
+            }
+            _ => parts.push(part),
+        }
+    }
+    parts.join("/")
 }
 
 /// One full example per error code, the rest as places. Thirty copies of one
@@ -526,6 +849,7 @@ pub fn only_audit(root: &Path, options: &Options) -> Result<ExitCode, String> {
         counted(diff.changes.len(), "changed file"),
         diff.base
     );
+    note_outside(root, options);
     let mut marks = Vec::new();
     let ok = audit_stage(root, options, &diff, &mut marks);
     if options.github {
@@ -537,7 +861,9 @@ pub fn only_audit(root: &Path, options: &Options) -> Result<ExitCode, String> {
 fn audit_stage(root: &Path, options: &Options, diff: &Diff, marks: &mut Vec<Mark>) -> bool {
     let mut findings = audit::run(root, diff);
     if options.allow_fewer_tests {
-        findings.retain(|f| f.rule != "weaker-tests");
+        // A count of what was removed has no line. A finding with a line is about a test
+        // that is still there and was switched off, and nobody accepted that.
+        findings.retain(|f| f.rule != "weaker-tests" || f.line > 0);
     }
     marks.extend(findings.iter().map(|f| Mark {
         blocks: f.level == Level::Block,
@@ -578,10 +904,25 @@ fn print_audit(findings: &[audit::Finding]) -> bool {
             println!("        {place}  {mark}{}", f.rule);
         }
     }
-    if blocking > 0 {
-        println!("        To keep one on purpose, write `// rustsure: ok <reason>` on that line.");
+    if let Some(comment) = comment_to_keep(findings) {
+        println!("        To keep one on purpose, write {comment} on that line.");
     }
     blocking == 0
+}
+
+/// How to accept a finding. A TOML file has other comments, and a finding without a line
+/// has no place for one.
+fn comment_to_keep(findings: &[audit::Finding]) -> Option<&'static str> {
+    let blocks = findings.iter().filter(|f| f.level == Level::Block);
+    let (rust, toml): (Vec<_>, Vec<_>) = blocks
+        .filter(|f| f.line > 0)
+        .partition(|f| f.path.ends_with(".rs"));
+    match (rust.is_empty(), toml.is_empty()) {
+        (true, true) => None,
+        (false, true) => Some("`// rustsure: ok <reason>`"),
+        (true, false) => Some("`# rustsure: ok <reason>`"),
+        (false, false) => Some("`// rustsure: ok <reason>` (in TOML `# rustsure: ok <reason>`)"),
+    }
 }
 
 enum Tests {
@@ -590,55 +931,85 @@ enum Tests {
     NoneRan,
 }
 
-fn test_stage(root: &Path, options: &Options, marks: &mut Vec<Mark>) -> Result<Tests, String> {
+fn test_stage(
+    root: &Path,
+    options: &Options,
+    diff: &Diff,
+    marks: &mut Vec<Mark>,
+) -> Result<Tests, String> {
     let mut command = Command::new("cargo");
     command
-        .args(["test", "--workspace", "--no-fail-fast"])
-        .args(&options.cargo_args)
+        .arg("test")
+        .args(cargo_args(&options.cargo_args, true))
         .current_dir(root);
-    let (ok, text) = match run_until_silent(command, options.timeout)? {
-        Run::Ended(ok, text) => (ok, text),
-        Run::Hung(text) => {
-            let stuck = stuck_tests(&text);
-            println!(
-                "  FAIL  test    no output for {} s, so it was stopped. {}",
-                options.timeout.as_secs(),
-                if stuck.is_empty() {
-                    "Run the tests one by one to find the one that hangs.".to_string()
-                } else {
-                    format!("Still running: {}", stuck.join(", "))
-                }
-            );
-            println!("        Usual causes: a `select!` or `recv` loop that never ends because a branch or a sender is still alive, a lock taken twice, a loop without an exit. If the test is only slow, raise --timeout.");
-            return Ok(Tests::Failed);
-        }
-    };
+    let (end, log) = runner::run(command, options.timeout)?;
+    if end == End::Silent {
+        print_hung(&log, options.timeout);
+        return Ok(Tests::Failed);
+    }
 
-    let (passed, failures, ignored) = count_results(&text);
+    let (passed, failed, ignored) = log.counts();
     let skipped = if ignored > 0 {
         format!(", {ignored} ignored")
     } else {
         String::new()
     };
-    if ok {
-        if passed == 0 {
+    let unfinished = log.unfinished();
+    if end == End::Exited(true) && unfinished.is_empty() {
+        let own = log.without_count();
+        if passed > 0 {
+            println!("  ok    test    {passed} passed{skipped}");
+        } else if own > 0 {
+            let programs = counted(own, "program");
+            println!("  ok    test    {programs} without a count of tests ended well{skipped}");
+        } else {
             println!("  none  test    0 tests ran{skipped}");
             return Ok(Tests::NoneRan);
         }
-        println!("  ok    test    {passed} passed{skipped}");
+        // With options the user may have chosen some of the tests.
+        if options.cargo_args.is_empty() {
+            note_missed(root, diff, &log, marks);
+        }
         return Ok(Tests::Passed);
     }
-    println!("  FAIL  test    {passed} passed, {failures} failed{skipped}");
-    let details = failure_details(&text);
+    if end == End::Exited(true) {
+        // Cargo is content, but the tests that were still to come never ran.
+        let names = unfinished.join(", ");
+        println!("  FAIL  test    {passed} passed, but {names} ended before all of its tests did");
+        println!("        Something there calls `std::process::exit`. A test has to return, or the others in its file are lost.");
+        return Ok(Tests::Failed);
+    }
+    let elsewhere = log.stderr.contains("(never executed)") || is_without_tests(&log.stderr);
+    if passed + failed == 0 && elsewhere {
+        println!("  none  test    the tests are built for another system, so they cannot run here");
+        println!(
+            "        To run them on this computer: rustsure check -- --target {}",
+            host(root)
+        );
+        return Ok(Tests::NoneRan);
+    }
+
+    let details = failure_details(&log.stdout);
+    if failed > 0 {
+        println!("  FAIL  test    {passed} passed, {failed} failed{skipped}");
+    } else if log.has_programs() {
+        let programs = programs_to_rerun(&log.stderr);
+        println!("  FAIL  test    {passed} passed, but not everything ran well: {programs}");
+    } else {
+        println!("  FAIL  test    the tests do not build");
+    }
     marks.extend(details.iter().filter_map(|block| failed_test(block)));
-    if details.is_empty() {
+    if details.is_empty() || !unfinished.is_empty() {
         // A crash (stack overflow, abort, segfault) leaves no summary behind.
-        print_tail(&text, 20);
+        print_tail(&without_progress(&log.stderr), 20);
+    }
+    if let Some(program) = still_running(&log.stderr) {
+        println!("        `{program}` is still running, and Windows does not replace a running program. Stop it and check again.");
     }
     for block in details.iter().take(MAX_FAILED_TESTS) {
         println!();
         for line in block {
-            println!("    {line}");
+            println!("    {}", cut(line));
         }
     }
     if details.len() > MAX_FAILED_TESTS {
@@ -651,19 +1022,119 @@ fn test_stage(root: &Path, options: &Options, marks: &mut Vec<Mark>) -> Result<T
     Ok(Tests::Failed)
 }
 
-fn count_results(text: &str) -> (usize, usize, usize) {
-    let mut totals = (0, 0, 0);
-    for line in text.lines().filter(|l| l.starts_with("test result:")) {
-        let number = |word: &str| {
-            line.split(['.', ';'])
-                .find_map(|part| part.trim().strip_suffix(word)?.trim().parse::<usize>().ok())
-                .unwrap_or(0)
-        };
-        totals.0 += number("passed");
-        totals.1 += number("failed");
-        totals.2 += number("ignored");
+/// A new test in a file that no `mod` names, or behind a `cfg`, is never compiled. It
+/// proves nothing, and nobody notices.
+fn note_missed(root: &Path, diff: &Diff, log: &Log, marks: &mut Vec<Mark>) {
+    let mut missed = Vec::new();
+    for change in diff.changes.iter().filter(|c| c.has_extension("rs")) {
+        let source = std::fs::read_to_string(root.join(&change.path)).unwrap_or_default();
+        for (line, name) in new_tests(change, &source) {
+            if !log.names_test(&name) {
+                let file = change.path.to_string_lossy().replace('\\', "/");
+                missed.push((file, line, name));
+            }
+        }
     }
-    totals
+    let Some((file, line, name)) = missed.first() else {
+        return;
+    };
+    let count = counted(missed.len(), "new test");
+    println!("        note: {count} did not run, for example `{name}` ({file}:{line}). Its file may belong to no `mod` and no target, or a `cfg` leaves it out.");
+    marks.extend(missed.into_iter().map(|(file, line, name)| Mark {
+        blocks: false,
+        file,
+        line,
+        title: "test did not run".into(),
+        text: format!("`{name}` is new, and cargo did not run it"),
+    }));
+}
+
+/// The line and the name of each `#[test]` that came with this change.
+fn new_tests(change: &Change, source: &str) -> Vec<(usize, String)> {
+    let lines = lex::scan(source);
+    let is_test = |code: &str| code.trim() == "#[test]" || code.trim().ends_with("::test]");
+    let mut found = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        if line.in_macro || !change.touches(i + 1) || !is_test(&line.code) {
+            continue;
+        }
+        let below = lines.iter().enumerate().skip(i + 1).take(8);
+        let mut names = below.filter_map(|(at, line)| {
+            let (_, name) = line.code.split_once("fn ")?;
+            let name: String = name
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
+            Some((at + 1, name))
+        });
+        found.extend(names.next().filter(|(_, name)| !name.is_empty()));
+    }
+    found
+}
+
+fn print_hung(log: &Log, limit: Duration) {
+    let stuck = log.stuck();
+    let place = if !stuck.is_empty() {
+        format!("Still running: {}", stuck.join(", "))
+    } else if let Some(name) = log.last_program() {
+        format!("It happened in {name}. Run its tests one by one to find the one that hangs.")
+    } else {
+        "Run the tests one by one to find the one that hangs.".into()
+    };
+    println!(
+        "  FAIL  test    no output for {} s, so it was stopped. {place}",
+        limit.as_secs()
+    );
+    println!("        Usual causes: a `select!` or `recv` loop that never ends because a branch or a sender is still alive, a lock taken twice, a loop without an exit. If the test is only slow, raise --timeout.");
+}
+
+/// The name of the system that this computer runs, for `--target`.
+fn host(root: &Path) -> String {
+    let out = Command::new("rustc").arg("-vV").current_dir(root).output();
+    let text = out.map_or_else(
+        |_| String::new(),
+        |o| String::from_utf8_lossy(&o.stdout).into(),
+    );
+    let mut lines = text.lines();
+    let host = lines.find_map(|line| line.strip_prefix("host: "));
+    host.unwrap_or("<host>").into()
+}
+
+/// Cargo says it for each of them: ``error: test failed, to rerun pass `--test own` ``.
+fn programs_to_rerun(stderr: &str) -> String {
+    let lines = stderr
+        .lines()
+        .filter_map(|line| line.split_once(", to rerun pass `"));
+    let names = lines.map(|(_, name)| format!("`cargo test {}`", name.trim_end_matches('`')));
+    names.collect::<Vec<_>>().join(", ")
+}
+
+/// What cargo prints while everything is fine.
+fn without_progress(stderr: &str) -> String {
+    let words = [
+        "Compiling",
+        "Finished",
+        "Running",
+        "Doc-tests",
+        "Checking",
+        "Downloaded",
+    ];
+    let is_progress = |line: &&str| {
+        let word = line.split_whitespace().next().unwrap_or("");
+        line.starts_with("   ") && words.contains(&word)
+    };
+    let lines = stderr.lines().filter(|line| !is_progress(line));
+    lines.map(|line| format!("{line}\n")).collect()
+}
+
+/// A failed comparison of two long lists is one line with all of their content.
+fn cut(line: &str) -> String {
+    const MOST: usize = 400;
+    let mut text: String = line.chars().take(MOST).collect();
+    if text.len() < line.len() {
+        text += " ... (cut)";
+    }
+    text
 }
 
 /// The `---- name stdout ----` blocks, without backtraces.
@@ -680,18 +1151,46 @@ fn failure_details(text: &str) -> Vec<Vec<String>> {
         {
             inside = false;
         } else if inside && !line.trim().is_empty() && !line.starts_with("note: run with") {
-            if let Some(block) = blocks.last_mut().filter(|b| b.len() < 14) {
+            if let Some(block) = blocks.last_mut() {
                 block.push(line.to_string());
             }
         }
     }
-    blocks
+    blocks.into_iter().map(shorten).collect()
+}
+
+/// What the test has printed itself comes first, and the reason why it failed last.
+fn shorten(mut block: Vec<String>) -> Vec<String> {
+    const MOST: usize = 14;
+    if block.len() > MOST {
+        let panic = block.iter().position(|line| line.contains("panicked at "));
+        // Keep a little of what came before it.
+        let from = panic.map_or(1, |at| at.saturating_sub(3).max(1));
+        if from > 1 {
+            block.splice(1..from, [format!("... ({} lines cut)", from - 1)]);
+        }
+        block.truncate(MOST);
+    }
+    block
 }
 
 /// `---- a::b stdout ----`, then `thread 'a::b' (12) panicked at src/a.rs:3:5:` and the reason.
 fn failed_test(block: &[String]) -> Option<Mark> {
     let name = block.first()?.strip_prefix("---- ")?;
     let name = name.trim_end_matches(" ----").trim_end_matches(" stdout");
+    if let Some((file, line)) = doc_test(name) {
+        return Some(Mark {
+            blocks: true,
+            file,
+            line,
+            title: "example in the documentation failed".into(),
+            text: block[1..]
+                .iter()
+                .map(|line| cut(line))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        });
+    }
     let at = block
         .iter()
         .position(|line| line.contains("panicked at "))?;
@@ -706,122 +1205,35 @@ fn failed_test(block: &[String]) -> Option<Mark> {
         file: parts.next()?.replace('\\', "/"),
         line,
         title: format!("test {name} failed"),
-        text: block[at + 1..].join("\n"),
+        text: block[at + 1..]
+            .iter()
+            .map(|line| cut(line))
+            .collect::<Vec<_>>()
+            .join("\n"),
     })
+}
+
+/// `src/lib.rs - half (line 7)`. The place in the panic is one in a temporary file.
+fn doc_test(name: &str) -> Option<(String, usize)> {
+    let (file, rest) = name.split_once(" - ")?;
+    let line = rest.rsplit_once("(line ")?.1.strip_suffix(')')?;
+    Some((file.replace('\\', "/"), line.parse().ok()?))
+}
+
+/// The program that cargo could not replace. Only the number of the error is the same
+/// in every language of Windows.
+fn still_running(stderr: &str) -> Option<&str> {
+    let (_, rest) = stderr.split_once("failed to remove file `")?;
+    let (file, rest) = rest.split_once('`')?;
+    let is_locked = rest.contains("(os error 5)") || rest.contains("(os error 32)");
+    let name = file.rsplit(['/', '\\']).next()?;
+    (is_locked && name.ends_with(".exe")).then_some(name)
 }
 
 fn print_tail(text: &str, count: usize) {
     let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
     for line in &lines[lines.len().saturating_sub(count)..] {
-        println!("    {line}");
-    }
-}
-
-enum Run {
-    Ended(bool, String),
-    /// The output so far.
-    Hung(String),
-}
-
-/// Runs to the end, or until the tests print nothing for `limit`. Compiling may
-/// take as long as it needs; the clock starts with the first test.
-fn run_until_silent(mut command: Command, limit: Duration) -> Result<Run, String> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
-    }
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("could not run cargo test: {e}"))?;
-
-    let (send, receive) = mpsc::channel::<(bool, String)>();
-    if let Some(out) = child.stdout.take() {
-        forward(out, true, send.clone());
-    }
-    if let Some(err) = child.stderr.take() {
-        forward(err, false, send.clone());
-    }
-    drop(send);
-
-    // Test results go to stdout; keep stderr apart so its lines do not cut into them.
-    let (mut stdout, mut stderr) = (String::new(), String::new());
-    let mut last_sign = Instant::now();
-    loop {
-        let left = if stdout.is_empty() {
-            Duration::from_secs(3600)
-        } else {
-            limit.saturating_sub(last_sign.elapsed())
-        };
-        match receive.recv_timeout(left) {
-            Ok((is_stdout, line)) => {
-                // Cargo reports a slow test after 60 s. That is no sign of progress.
-                if !line.contains(SLOW_TEST) {
-                    last_sign = Instant::now();
-                }
-                if is_stdout {
-                    stdout.push_str(&line);
-                } else {
-                    stderr.push_str(&line);
-                }
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                kill_tree(&mut child);
-                return Ok(Run::Hung(stdout));
-            }
-        }
-    }
-    let status = child.wait().map_err(|e| e.to_string())?;
-    Ok(Run::Ended(status.success(), stderr + &stdout))
-}
-
-const SLOW_TEST: &str = " has been running for over ";
-
-/// `test a::b has been running for over 60 seconds`
-fn stuck_tests(text: &str) -> Vec<&str> {
-    text.lines()
-        .filter_map(|l| l.strip_prefix("test ")?.split_once(SLOW_TEST))
-        .map(|(name, _)| name)
-        .collect()
-}
-
-fn forward(
-    stream: impl Read + Send + 'static,
-    is_stdout: bool,
-    send: mpsc::Sender<(bool, String)>,
-) {
-    std::thread::spawn(move || {
-        let mut reader = BufReader::new(stream);
-        let mut line = Vec::new();
-        while matches!(reader.read_until(b'\n', &mut line), Ok(n) if n > 0) {
-            let text = String::from_utf8_lossy(&line).into_owned();
-            if send.send((is_stdout, text)).is_err() {
-                return;
-            }
-            line.clear();
-        }
-    });
-}
-
-/// `cargo test` starts the test binaries itself, so killing cargo is not enough.
-pub fn kill_tree(child: &mut Child) {
-    let id = child.id().to_string();
-    let result = if cfg!(windows) {
-        Command::new("taskkill")
-            .args(["/T", "/F", "/PID", &id])
-            .output()
-    } else {
-        Command::new("kill")
-            .args(["-9", &format!("-{id}")])
-            .output()
-    };
-    if !result.is_ok_and(|o| o.status.success()) {
-        // rustsure: ok it may have exited by itself in the meantime
-        let _ = child.kill();
+        println!("    {}", cut(line));
     }
 }
 
@@ -836,17 +1248,99 @@ mod tests {
         std::fs::write(root.join("a.rs"), "let mut é = 1; let mut b = 2;").unwrap();
         let edit = |start, end, text: &str| Edit {
             file: "a.rs".into(),
+            lines: (1, 1),
             start,
             end,
             text: text.into(),
         };
         let (first, second) = ([edit(4, 8, "")], [edit(20, 24, "")]);
         let crossing = [edit(6, 10, "x"), edit(0, 1, "y")];
-        assert_eq!(apply(&root, &[&first, &crossing, &[], &second]), Ok(2));
+        let (count, before) = apply(&root, &[&first, &crossing, &[], &second]).unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(before[0].1, "let mut é = 1; let mut b = 2;".as_bytes());
         let text = std::fs::read_to_string(root.join("a.rs")).unwrap();
         assert_eq!(text, "let é = 1; let b = 2;");
-        assert_eq!(apply(&root, &[&[edit(5, 500, "")]]), Ok(0));
+        assert_eq!(apply(&root, &[&[edit(5, 500, "")]]).unwrap().0, 0);
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn each_command_gets_the_options_it_knows() {
+        let args = |text: &str, for_tests| {
+            let wanted: Vec<String> = text.split_whitespace().map(String::from).collect();
+            cargo_args(&wanted, for_tests).join(" ")
+        };
+        assert_eq!(args("", false), "--workspace --all-targets");
+        assert_eq!(args("", true), "--workspace --no-fail-fast");
+        let filter = "--features a,b halves --no-fail-fast -- --test-threads=1";
+        assert_eq!(
+            args(filter, false),
+            "--workspace --all-targets --features a,b"
+        );
+        assert_eq!(args(filter, true), format!("--workspace {filter}"));
+        assert_eq!(args("-p x", false), "--all-targets -p x");
+        assert_eq!(args("--package=x", true), "--no-fail-fast --package=x");
+        assert_eq!(
+            args("--workspace --all-targets", false),
+            "--workspace --all-targets"
+        );
+        assert_eq!(
+            args("--test t -- -p", false),
+            "--workspace --all-targets --test t"
+        );
+    }
+
+    #[test]
+    fn finds_the_names_of_new_tests() {
+        let source = "#[test]\nfn old() {}\n#[test]\n#[ignore = \"x\"]\nfn a_1() {}\n#[tokio::test]\nasync fn b() {}\nconst X: &str = \"\n#[test]\nfn text() {}\n\";\n";
+        let change = Change {
+            added: (3..12).collect(),
+            ..Change::default()
+        };
+        let names = [(5, "a_1".to_string()), (7, "b".to_string())];
+        assert_eq!(new_tests(&change, source), names);
+    }
+
+    #[test]
+    fn names_the_program_that_has_to_stop() {
+        let said = |file: &str, code: u8| {
+            format!("error: failed to remove file `{file}`\n\nCaused by:\n  Acces refuzat. (os error {code})\n")
+        };
+        assert_eq!(still_running(&said("C:\\x\\a-b.exe", 5)), Some("a-b.exe"));
+        assert_eq!(still_running(&said("C:\\x\\a-b.exe", 2)), None);
+        assert_eq!(still_running(&said("/x/libdemo.rlib", 5)), None);
+    }
+
+    #[test]
+    fn knows_a_target_without_tests() {
+        let on_a_chip = "error[E0463]: can't find crate for `test`\n\nerror: x\n";
+        assert!(is_without_tests(on_a_chip));
+        assert!(!is_without_tests(
+            "error[E0463]: can't find crate for `tester`"
+        ));
+    }
+
+    #[test]
+    fn knows_a_lint_from_an_error() {
+        let is_lint = |code: &str| {
+            let json = format!(
+                r#"{{"reason":"compiler-message","message":{{"level":"error","code":{{"code":"{code}"}},"message":"m","rendered":"","spans":[{{"is_primary":true,"file_name":"src/../b/a.rs","line_start":4,"line_end":4}}]}}}}"#
+            );
+            let found = diagnostics(&json).remove(0);
+            assert_eq!(found.file, "b/a.rs");
+            found.is_lint()
+        };
+        assert!(is_lint("unused_variables") && is_lint("clippy::eq_op") && is_lint("Ex"));
+        assert!(!is_lint("E0382") && !is_lint(""));
+    }
+
+    #[test]
+    fn finds_the_lints_that_a_project_does_not_want() {
+        let manifest = "[lints.clippy]\npedantic = \"warn\"\ncast_sign_loss = { level = \"allow\", priority = 1 }\n[workspace.lints]\nclippy.dbg_macro = \"allow\"\nrust.unused = \"allow\"\n[features]\nx = [\"allow\"]\n";
+        assert_eq!(
+            allowed_lints(manifest),
+            ["clippy::cast_sign_loss", "clippy::dbg_macro"]
+        );
     }
 
     #[test]
@@ -860,12 +1354,6 @@ mod tests {
         assert!(!float_to_int(
             "casting `u64` to `u32` may truncate the value"
         ));
-    }
-
-    #[test]
-    fn adds_up_every_test_binary() {
-        let text = "test result: ok. 3 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s\nx\ntest result: FAILED. 2 passed; 4 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.20s\n";
-        assert_eq!(count_results(text), (5, 4, 1));
     }
 
     #[test]
@@ -892,27 +1380,16 @@ mod tests {
     }
 
     #[test]
-    fn names_the_stuck_test() {
-        let text =
-            "running 2 tests\ntest a ... ok\ntest t::b has been running for over 60 seconds\n";
-        assert_eq!(stuck_tests(text), ["t::b"]);
-    }
-
-    #[test]
-    fn stops_a_command_that_goes_silent() {
-        let mut command = if cfg!(windows) {
-            let mut c = Command::new("cmd");
-            c.args(["/C", "echo running 1 test&ping -n 30 127.0.0.1 >nul"]);
-            c
-        } else {
-            let mut c = Command::new("sh");
-            c.args(["-c", "echo running 1 test; sleep 30"]);
-            c
-        };
-        command.env("LC_ALL", "C");
-        let start = Instant::now();
-        let result = run_until_silent(command, Duration::from_millis(300)).unwrap();
-        assert!(matches!(result, Run::Hung(text) if text.starts_with("running 1 test")));
-        assert!(start.elapsed() < Duration::from_secs(10));
+    fn the_reason_of_a_failure_is_not_cut_off() {
+        let steps: String = (0..40).map(|n| format!("step {n}\n")).collect();
+        let text = format!("---- a stdout ----\n{steps}thread 'a' panicked at src/lib.rs:3:5:\nthe reason\n\nfailures:\n");
+        let block = &failure_details(&text)[0];
+        assert_eq!(block[1], "... (37 lines cut)");
+        assert_eq!(block.last().unwrap(), "the reason");
+        assert_eq!(failed_test(block).unwrap().line, 3);
+        let docs = ["---- src\\a.rs - b::half (line 7) stdout ----", "no"].map(String::from);
+        let mark = failed_test(&docs).unwrap();
+        assert_eq!((mark.file.as_str(), mark.line), ("src/a.rs", 7));
+        assert!(cut(&"é".repeat(5000)).chars().count() < 420);
     }
 }

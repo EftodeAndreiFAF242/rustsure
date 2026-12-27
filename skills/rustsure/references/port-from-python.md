@@ -47,7 +47,7 @@ If only one slow function matters, do not port the program. Write that function 
 | `str(1.0) == "1.0"`, `str(1e16) == "1e+16"` | `{}` prints `1` and `10000000000000000`. `{:?}` prints `1.0` and `1e16` |
 | `json.dumps` writes `", "` and `": "` and escapes non-ASCII | `serde_json` writes compact UTF-8. Matters when bytes are hashed or compared |
 | `datetime.now()` has no time zone | decide: `jiff::Zoned` or `Timestamp`. Say what you chose |
-| `open(path)` uses the system encoding and turns `\r\n` into `\n` | Rust reads UTF-8 and keeps `\r`. `lines()` removes it |
+| `open(path)` uses the system encoding before Python 3.15, then UTF-8, and turns `\r\n` into `\n` | Rust reads UTF-8 and keeps `\r`. `lines()` removes it |
 | `re` has look-around and back-references | `regex` has neither. Use `fancy-regex`, or restructure. `\d` matches all Unicode digits in both |
 | default arguments are created once | a mutable default is shared between calls; check if the original relies on it |
 | generators run lazily | iterators do too. A `Vec` changes when side effects happen and how much memory is used |

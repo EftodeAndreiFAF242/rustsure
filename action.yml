@@ -7,7 +7,7 @@ branding:
 
 inputs:
   base:
-    description: Judge the changes since this branch or commit. Empty means the base of the pull request, or the previous commit on a push.
+    description: Judge the changes since this branch or commit. Empty means the base of the pull request. On a push it is the previous commit, or the main branch if there is none, as on a new branch or after a force push.
     default: ""
   command:
     description: "`check` for everything, `audit` for only the shortcut audit (seconds, no build)"
@@ -29,18 +29,11 @@ runs:
         COMMAND: ${{ inputs.command }}
         ARGS: ${{ inputs.args }}
         ANNOTATIONS: ${{ inputs.annotations }}
-        BASE: ${{ inputs.base || github.event.pull_request.base.sha || github.event.before }}
-        TOOL: ${{ github.action_path }}/skills/rustsure/tool/Cargo.toml
-        CARGO_TARGET_DIR: ${{ runner.temp }}/rustsure
-      run: |
-        cargo build --quiet --release --manifest-path "$TOOL"
-        tool="$CARGO_TARGET_DIR/release/rustsure"
-        unset CARGO_TARGET_DIR
-        # A new branch has no "before", only zeros.
-        if [ -n "${BASE//0/}" ]; then set -- --base "$BASE"; else set --; fi
-        if [ "$ANNOTATIONS" = true ]; then set -- "$@" --github; fi
-        read -r -a extra <<< "$ARGS"
-        status=0
-        "$tool" "$COMMAND" "$@" "${extra[@]}" | tee "$RUNNER_TEMP/rustsure.txt" || status=${PIPESTATUS[0]}
-        { echo '### rustsure'; echo '```text'; sed '/^::/d' "$RUNNER_TEMP/rustsure.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-        exit "$status"
+        BASE: ${{ inputs.base }}
+        PULL_BASE: ${{ github.event.pull_request.base.sha }}
+        PULL_HEAD: ${{ github.event.pull_request.head.sha }}
+        QUEUE_BASE: ${{ github.event.merge_group.base_sha }}
+        BEFORE: ${{ github.event.before }}
+        MAIN_BRANCH: ${{ github.event.repository.default_branch }}
+      # These variables are also right in a container, unlike `github.action_path`.
+      run: source "$GITHUB_ACTION_PATH/.github/action.sh"

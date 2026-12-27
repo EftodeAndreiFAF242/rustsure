@@ -1,7 +1,8 @@
 //! Looks for signs that a program changes something outside of itself. Such an
 //! original must not be called with unusual input: `delete_old(-1)` is no test.
 //!
-//! This reads single words, so it can be wrong. It is meant to be too careful.
+//! This reads single words, so it can be wrong. It is meant to be too careful. What it
+//! overlooks, the recorders stop while the program runs.
 
 use crate::git;
 use std::path::Path;
@@ -9,15 +10,21 @@ use std::path::Path;
 const PYTHON_MODULES: &str = "shutil subprocess multiprocessing socket smtplib ftplib telnetlib imaplib \
     http urllib requests httpx aiohttp websockets paramiko fabric sqlite3 psycopg psycopg2 asyncpg pymysql \
     MySQLdb mysql sqlalchemy django peewee pymongo redis celery pika kafka boto3 botocore google azure stripe \
-    twilio ctypes cffi winreg serial RPi pyautogui selenium playwright";
+    twilio ctypes cffi winreg serial RPi pyautogui selenium playwright shelve dbm webbrowser";
 const PYTHON_CALLS: &str = "os.remove os.unlink os.rmdir os.removedirs os.rename os.renames os.replace os.system \
     os.popen os.startfile os.kill os.chmod os.chown os.mkdir os.makedirs os.truncate os.link os.symlink os.write \
-    unlink rmdir write_text write_bytes touch mkdir eval exec __import__";
+    os.fork os.execv os.execvp os.spawnl os.spawnv unlink rmdir write_text write_bytes touch mkdir eval exec \
+    __import__ create_subprocess_exec create_subprocess_shell open_connection start_server";
 const SCRIPT_MODULES: &str = "fs child_process net tls http https http2 dgram cluster fs-extra graceful-fs rimraf del \
     execa shelljs zx axios got ky undici node-fetch superagent ws socket.io-client pg postgres mysql mysql2 sqlite \
     sqlite3 better-sqlite3 mongodb mongoose redis ioredis knex sequelize typeorm drizzle-orm nodemailer stripe twilio \
-    amqplib kafkajs serialport puppeteer playwright";
-const SCRIPT_CALLS: &str = "fetch XMLHttpRequest WebSocket eval Deno Bun";
+    amqplib kafkajs serialport puppeteer playwright worker_threads";
+const SCRIPT_CALLS: &str =
+    "fetch XMLHttpRequest WebSocket eval Deno Bun getBuiltinModule process.kill process.binding \
+    process.dlopen";
+
+const PYTHON_FILES: [&str; 2] = ["py", "pyw"];
+const SCRIPT_FILES: [&str; 8] = ["ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts"];
 
 /// The first file and word that look like an effect, for example "legacy/clean.py uses `os.remove`".
 pub fn sign(root: &Path) -> Option<String> {
@@ -26,20 +33,127 @@ pub fn sign(root: &Path) -> Option<String> {
         if found.is_some() {
             return;
         }
-        let word = match path.extension().and_then(|e| e.to_str()) {
-            Some("py") => std::fs::read_to_string(path).map(|text| text.lines().find_map(python)),
-            Some("ts" | "tsx" | "js" | "mjs" | "cjs" | "mts" | "cts") => {
-                std::fs::read_to_string(path).map(|text| text.lines().find_map(script))
-            }
-            _ => return,
+        let end = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        let search = if PYTHON_FILES.contains(&end) {
+            in_python
+        } else if SCRIPT_FILES.contains(&end) {
+            in_script
+        } else {
+            return;
         };
         let name = path.strip_prefix(root).unwrap_or(path).display();
-        found = match word {
-            Ok(word) => word.map(|word| format!("{name} uses `{word}`")),
+        // An old file may have an old encoding. The words to look for are the same in it.
+        found = match std::fs::read(path) {
+            Ok(text) => {
+                search(&String::from_utf8_lossy(&text)).map(|word| format!("{name} uses `{word}`"))
+            }
             Err(_) => Some(format!("{name} could not be read")),
         };
     });
     found
+}
+
+/// The first file and word that depend on the day, for example "legacy/age.py uses `today()`".
+pub fn clock(root: &Path) -> Option<String> {
+    const WORDS: [&str; 7] = [
+        "today()",
+        "now()",
+        "time.time()",
+        "localtime()",
+        "gmtime()",
+        "Date.now()",
+        "new Date()",
+    ];
+    let mut found = None;
+    git::walk(root, &mut |path| {
+        let end = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        if found.is_none() && (PYTHON_FILES.contains(&end) || SCRIPT_FILES.contains(&end)) {
+            let text = std::fs::read(path).unwrap_or_default();
+            let text = String::from_utf8_lossy(&text);
+            let word = WORDS.iter().find(|word| text.contains(*word));
+            let name = path.strip_prefix(root).unwrap_or(path).display();
+            found = word.map(|word| format!("{name} uses `{word}`"));
+        }
+    });
+    found
+}
+
+fn in_python(text: &str) -> Option<String> {
+    let mut other_names = Vec::new(); // `import os as o`
+    let mut quote = "";
+    let mut open = String::new(); // the first lines of a call or an import with brackets
+    let mut depth = 0;
+    for line in text.lines() {
+        // Not the text between three quotes: it often describes what the program does.
+        let marks = |mark: &str| line.matches(mark).count() % 2 == 1;
+        if !quote.is_empty() {
+            quote = if marks(quote) { "" } else { quote };
+            continue;
+        }
+        quote = ["\"\"\"", "'''"]
+            .into_iter()
+            .find(|mark| marks(mark))
+            .unwrap_or("");
+        for part in line.split(';') {
+            let part = part.trim();
+            // `try: import os`
+            let part = part.split_once(": ").map_or(part, |(_, rest)| {
+                if rest.starts_with("import ") || rest.starts_with("from ") {
+                    rest
+                } else {
+                    part
+                }
+            });
+            for module in part.strip_prefix("import ").unwrap_or("").split(',') {
+                other_names.extend(module.trim().split_once(" as "));
+            }
+            let mut renamed = part.to_string();
+            for (module, name) in &other_names {
+                renamed = with_real_name(&renamed, name, module);
+            }
+            if let Some(found) = python(&renamed) {
+                return Some(found);
+            }
+        }
+        depth += brackets(line);
+        open = format!("{open} {}", line.trim());
+        if depth <= 0 || open.len() > 2000 {
+            if let Some(found) = python(&open) {
+                return Some(found);
+            }
+            (open, depth) = (String::new(), 0);
+        }
+    }
+    None
+}
+
+/// `o.remove(x)` is `os.remove(x)` after `import os as o`.
+fn with_real_name(line: &str, name: &str, module: &str) -> String {
+    let mut out = String::new();
+    for (i, part) in line.split(&format!("{name}.")).enumerate() {
+        if i > 0 {
+            let inside = out.ends_with(|c| is_word(c) || c == '.');
+            out += if inside { name } else { module };
+            out.push('.');
+        }
+        out += part;
+    }
+    out
+}
+
+/// How many brackets stay open at the end of the line, without those in texts.
+fn brackets(line: &str) -> i32 {
+    let (mut depth, mut quote) = (0, None);
+    for c in line.chars() {
+        match quote {
+            Some(q) if q == c => quote = None,
+            Some(_) => {}
+            None if c == '#' => break,
+            None if c == '"' || c == '\'' => quote = Some(c),
+            None => depth += i32::from("([{".contains(c)) - i32::from(")]}".contains(c)),
+        }
+    }
+    depth
 }
 
 fn python(line: &str) -> Option<String> {
@@ -63,7 +177,10 @@ fn python(line: &str) -> Option<String> {
         let from_os = names
             .split(|c: char| !is_word(c))
             .find_map(|name| known(&format!("{module}.{name}"), PYTHON_CALLS));
-        return known(first_part(module), PYTHON_MODULES).or(from_os);
+        let all = (module == "os" && names.trim() == "*").then(|| "from os import *".to_string());
+        return known(first_part(module), PYTHON_MODULES)
+            .or(from_os)
+            .or(all);
     }
     if line.contains("open(") {
         // The mode is a short text such as "w", "ab" or "r+".
@@ -75,6 +192,26 @@ fn python(line: &str) -> Option<String> {
         }
     }
     calls(line, PYTHON_CALLS)
+}
+
+fn in_script(text: &str) -> Option<String> {
+    let mut before = "";
+    for line in text.lines().map(str::trim) {
+        // `from` and the name of the module may be on two lines.
+        let whole = if before.ends_with("from")
+            || before.ends_with("require(")
+            || before.ends_with("import(")
+        {
+            format!("{before} {line}")
+        } else {
+            line.to_string()
+        };
+        if let Some(found) = script(&whole) {
+            return Some(found);
+        }
+        before = line;
+    }
+    None
 }
 
 fn script(line: &str) -> Option<String> {
@@ -101,13 +238,15 @@ fn script(line: &str) -> Option<String> {
 }
 
 /// A known name directly before `(` or `.`, for example `os.remove(` or `path.unlink(`.
+/// A name such as `os.remove` counts without a call too: `delete = os.remove`.
 fn calls(line: &str, names: &str) -> Option<String> {
     line.split(|c: char| !is_word(c) && c != '.')
         .find_map(|word| {
             let last = word.rsplit('.').next().unwrap_or(word);
             let called = line.contains(&format!("{word}("));
             let whole = known(word, names).or_else(|| known(first_part(word), names));
-            whole.or(known(last, names)).filter(|_| called)
+            let whole = whole.filter(|name| called || (name.contains('.') && name == word));
+            whole.or(known(last, names).filter(|_| called))
         })
 }
 
@@ -143,7 +282,23 @@ mod tests {
             "f = open(name, mode=\"a+\")",
             "eval(text)",
         ] {
-            assert!(python(line).is_some(), "{line}");
+            assert!(in_python(line).is_some(), "{line}");
+        }
+    }
+
+    #[test]
+    fn finds_python_that_hides_it() {
+        for text in [
+            "import os as o\no.remove(path)",
+            "from os import *\nremove(path)",
+            "import json; import shutil",
+            "try: import shutil\nexcept ImportError: pass",
+            "delete = os.remove\ndelete(path)",
+            "from os import (\n    path,\n    remove,\n)",
+            "with open(\n    name,\n    'w',\n) as f:\n    pass",
+            "\"\"\"A text (with one bracket.\n\"\"\"\nimport shutil",
+        ] {
+            assert!(in_python(text).is_some(), "{text}");
         }
     }
 
@@ -156,8 +311,11 @@ mod tests {
             "import { PrismaClient } from \"@prisma/client\";",
             "const r = await fetch(url);",
             "await Deno.remove(path);",
+            "import {\n  rmSync,\n} from\n  'fs';",
+            "process.getBuiltinModule('fs').rmSync(path)",
+            "process.kill(id)",
         ] {
-            assert!(script(line).is_some(), "{line}");
+            assert!(in_script(line).is_some(), "{line}");
         }
     }
 
@@ -172,8 +330,11 @@ mod tests {
             "requests = [r for r in rows]",
             "value = ast.literal_eval(text)",
             "removed = names.remove(name)",
+            "\"\"\"Works like\n    os.remove(path)\n\"\"\"\nx = 1",
+            "import numpy as np\nnp.exp(1); gnp.remove(1)",
+            "a = f(\n  'w',\n)\nb = open(name)",
         ] {
-            assert_eq!(python(line), None, "{line}");
+            assert_eq!(in_python(line), None, "{line}");
         }
         for line in [
             "import { total } from \"./net-price.ts\";",
@@ -181,7 +342,7 @@ mod tests {
             "// fetch(url)",
             "const fs = 3;",
         ] {
-            assert_eq!(script(line), None, "{line}");
+            assert_eq!(in_script(line), None, "{line}");
         }
     }
 }

@@ -1,7 +1,12 @@
+use std::time::Duration;
+
 use anyhow::Context;
 use axum_service::{AppState, app};
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
+
+/// How long open requests may take after the signal to stop.
+const SHUTDOWN_LIMIT: Duration = Duration::from_secs(15);
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -20,9 +25,16 @@ async fn main() -> anyhow::Result<()> {
         .with_context(|| format!("could not listen on {address}"))?;
     tracing::info!("listening on {address}");
 
-    axum::serve(listener, app(state))
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    let server = axum::serve(listener, app(state)).with_graceful_shutdown(shutdown_signal());
+    let limit = async {
+        shutdown_signal().await;
+        tokio::time::sleep(SHUTDOWN_LIMIT).await;
+    };
+    tokio::select! {
+        result = server => result?,
+        // One client that never finishes its request must not keep the program alive.
+        () = limit => tracing::warn!("stopped before all requests were finished"),
+    }
     Ok(())
 }
 

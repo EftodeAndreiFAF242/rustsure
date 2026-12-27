@@ -6,16 +6,19 @@ mod best;
 mod check;
 mod drive;
 mod effects;
+mod format;
 mod git;
 mod github;
 mod golden;
 mod init;
 mod json;
 mod lex;
+mod project;
 mod record;
+mod runner;
 mod scan;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -27,9 +30,9 @@ rustsure: look up real APIs, run the checks, catch the shortcuts
   rustsure check [options]          fmt + clippy + audit + tests, in one digest
   rustsure audit [options]          only the shortcut audit (instant)
   rustsure init                     write the steps into AGENTS.md, for models that do not open skills
-  rustsure original                 for a port: turn the real answers of the Python or TypeScript
-                                    program into Rust tests
-  rustsure drive <task> -- <agent>  lead any agent through write, check, fix and review
+  rustsure original                 for a port: turn the real answers of the Python, JavaScript
+                                    or TypeScript program into Rust tests
+  rustsure drive <task> -- <agent>  lead any agent through write, check, fix, test, review
                                     (<task> is text or a file; <agent> is its command,
                                     which gets the prompt on stdin or in place of {})
 
@@ -42,7 +45,8 @@ options
   --allow-fewer-tests   accept that tests were removed on purpose
   --github              also mark the lines of the pull request, in GitHub Actions
   --dir <path>          run in another folder
-  --rounds <n>          drive: start the agent at most this often (default 8)
+  --rounds <n>          drive: at most this many rounds of work (default 8). A round in
+                        which nothing changes does not count
   --minutes <n>         drive: stop a round after this time (default 30)
   --original <yes|no>   original, drive: may the original program be run? Without this,
                         only if it seems to change nothing outside of itself
@@ -59,6 +63,11 @@ fn main() -> ExitCode {
             std::env::remove_var(&key);
         }
     }
+    // CI often asks cargo for colours. Here its text is read, and shown without them.
+    if std::env::var_os("CARGO_TERM_COLOR").is_some() {
+        std::env::set_var("CARGO_TERM_COLOR", "never");
+    }
+    quiet_when_nobody_reads();
     let args: Vec<String> = std::env::args_os()
         .skip(1)
         .map(|a| a.to_string_lossy().into_owned())
@@ -70,6 +79,19 @@ fn main() -> ExitCode {
             ExitCode::from(3)
         }
     }
+}
+
+/// `rustsure check | head -1` closes the output early. That is no crash of this program,
+/// but it is no verdict either, so the exit code is never 0.
+fn quiet_when_nobody_reads() {
+    let usual = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic| {
+        let text = panic.payload().downcast_ref::<String>();
+        if text.is_some_and(|text| text.starts_with("failed printing to std")) {
+            std::process::exit(3);
+        }
+        usual(panic);
+    }));
 }
 
 struct Args {
@@ -100,15 +122,18 @@ fn parse(args: &[String]) -> Result<Args, String> {
             cargo_args: Vec::new(),
         },
     };
+    let args = with_values_apart(args);
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
         let mut value = || rest.next().cloned().ok_or(format!("{arg} needs a value"));
         match arg.as_str() {
             "--base" => out.options.base = Some(value()?),
             "--dir" => out.dir = value()?.into(),
-            "--timeout" => out.options.timeout = Duration::from_secs(number(arg, &value()?)?),
-            "--rounds" => out.rounds = number(arg, &value()?)?,
-            "--minutes" => out.minutes = number(arg, &value()?)?,
+            "--timeout" => {
+                out.options.timeout = Duration::from_secs(at_least_1(arg, &value()?)?.into());
+            }
+            "--rounds" => out.rounds = at_least_1(arg, &value()?)?,
+            "--minutes" => out.minutes = at_least_1(arg, &value()?)?,
             "--original" => {
                 out.original = match value()?.as_str() {
                     "yes" => Some(true),
@@ -128,7 +153,9 @@ fn parse(args: &[String]) -> Result<Args, String> {
             "-h" | "--help" => out.words = vec!["help".into()],
             "-V" | "--version" => out.words = vec!["version".into()],
             flag if flag.starts_with('-') => {
-                return Err(format!("unknown option `{flag}`\n\n{HELP}"))
+                return Err(format!(
+                    "unknown option `{flag}`. If it is one for cargo, put it after `--`: rustsure check -- {flag}\n\n{HELP}"
+                ))
             }
             word => out.words.push(word.into()),
         }
@@ -136,9 +163,29 @@ fn parse(args: &[String]) -> Result<Args, String> {
     Ok(out)
 }
 
-fn number<T: std::str::FromStr>(option: &str, text: &str) -> Result<T, String> {
-    text.parse()
-        .map_err(|_| format!("{option} wants a whole number, not `{text}`"))
+/// `--base=main` means the same as `--base main`. What comes after `--` is for others.
+fn with_values_apart(args: &[String]) -> Vec<String> {
+    let own = args.iter().take_while(|arg| *arg != "--").count();
+    let mut out = Vec::new();
+    for arg in &args[..own] {
+        match arg
+            .split_once('=')
+            .filter(|(name, _)| name.starts_with("--"))
+        {
+            Some((name, value)) => out.extend([name.to_string(), value.to_string()]),
+            None => out.push(arg.clone()),
+        }
+    }
+    out.extend_from_slice(&args[own..]);
+    out
+}
+
+fn at_least_1(option: &str, text: &str) -> Result<u32, String> {
+    match text.parse() {
+        Ok(0) => Err(format!("{option} wants at least 1")),
+        Ok(number) => Ok(number),
+        Err(_) => Err(format!("{option} wants a whole number, not `{text}`")),
+    }
 }
 
 fn dispatch(args: &[String]) -> Result<ExitCode, String> {
@@ -147,10 +194,22 @@ fn dispatch(args: &[String]) -> Result<ExitCode, String> {
     match words[..] {
         [] | ["help", ..] => println!("{HELP}"),
         ["version"] => println!("rustsure {}", env!("CARGO_PKG_VERSION")),
-        ["check"] => return check::run(&workspace(&args.dir)?, &args.options),
-        ["audit"] => return check::only_audit(&workspace(&args.dir)?, &args.options),
-        ["api", krate] => api::run(&workspace(&args.dir)?, krate, None)?,
-        ["api", krate, name] => api::run(&workspace(&args.dir)?, krate, Some(name))?,
+        ["check"] => match project::root(&args.dir) {
+            Ok(root) => return check::run(&root, &args.options),
+            // Whoever broke Cargo.toml has to repair it. That is a fail, unlike a project
+            // that is not there: a hook sends the agent back for the first one only.
+            Err(why) if why.contains("Cargo.toml") && !why.starts_with("no Cargo.toml") => {
+                println!("  FAIL  build   cargo cannot read this project\n{why}\nverdict: FAIL");
+                return Ok(ExitCode::FAILURE);
+            }
+            Err(why) => return Err(why),
+        },
+        ["audit"] => {
+            let root = project::root_without_cargo(&args.dir)?;
+            return check::only_audit(&root, &args.options);
+        }
+        ["api", krate] => api::run(&project::root(&args.dir)?, krate, None)?,
+        ["api", krate, name] => api::run(&project::root(&args.dir)?, krate, Some(name))?,
         ["drive", ref task @ ..] => {
             let task = task.join(" ");
             let task = match std::fs::read_to_string(&task) {
@@ -160,24 +219,18 @@ fn dispatch(args: &[String]) -> Result<ExitCode, String> {
             let plan = drive::Plan {
                 task: &task,
                 agent: &args.options.cargo_args,
-                rounds: args.rounds.max(1),
+                rounds: args.rounds,
                 limit: Duration::from_secs(u64::from(args.minutes) * 60),
                 original: args.original,
             };
-            return drive::run(&workspace(&args.dir)?, &plan, &args.options);
+            return drive::run(&project::root(&args.dir)?, &plan, &args.options);
         }
-        ["original"] => return record::step_by_step(&workspace(&args.dir)?, args.original),
-        ["init"] => init::run(&workspace(&args.dir)?)?,
-        ["scan"] => scan::run(&workspace(&args.dir)?)?,
+        ["original"] => return record::step_by_step(&project::root(&args.dir)?, args.original),
+        ["init"] => init::run(&project::root(&args.dir)?)?,
+        ["scan"] => scan::run(&project::root(&args.dir)?)?,
         _ => return Err(format!("unknown command `{}`\n\n{HELP}", words.join(" "))),
     }
     Ok(ExitCode::SUCCESS)
-}
-
-/// The compiler reports paths from the workspace root, so work from there.
-fn workspace(dir: &Path) -> Result<PathBuf, String> {
-    let meta = api::metadata(dir, &["--no-deps"])?;
-    Ok(PathBuf::from(meta.get("workspace_root").str()))
 }
 
 #[cfg(test)]
@@ -205,5 +258,15 @@ mod tests {
         assert!(parse(&words("check --bse main")).is_err());
         assert!(parse(&words("check --base")).is_err());
         assert!(parse(&words("check --timeout soon")).is_err());
+        assert!(parse(&words("check --timeout 0")).is_err());
+        assert!(parse(&words("check --fast=yes")).is_ok_and(|a| a.words != ["check"]));
+    }
+
+    #[test]
+    fn a_value_can_follow_an_equals_sign() {
+        let a = parse(&words("check --base=a=b --timeout=5 -- --features=x")).unwrap();
+        assert_eq!(a.options.base.as_deref(), Some("a=b"));
+        assert_eq!(a.options.timeout.as_secs(), 5);
+        assert_eq!(a.options.cargo_args, ["--features=x"]);
     }
 }

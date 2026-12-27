@@ -24,7 +24,7 @@ cd your-project
 rustsure audit --base HEAD~20
 ```
 
-This compares your files with the state 20 commits ago. It builds nothing and sends nothing. For the change in the picture it prints:
+This compares your files with the state 20 commits ago. In a younger project, it compares with the first commit. It builds nothing and sends nothing. For the change in the picture it prints:
 
 ```console
 $ rustsure audit
@@ -44,11 +44,11 @@ Only changed lines are judged, so old code stays quiet. To keep a flagged line, 
   <source media="(max-width: 640px) and (prefers-color-scheme: light)" srcset="docs/cases-phone-light.svg">
   <source media="(max-width: 640px)" srcset="docs/cases-phone-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="docs/cases-light.svg">
-  <img alt="cargo test stops 0 of 20, Clippy with its default lints 1, Clippy with 13 stricter lints 10, rustsure check 17. Eight are stopped only by rustsure, among them the deleted test. Three get past it: an error dropped with let _, a wrong formula without a test, and a test that can not fail. Good changes stopped by mistake, of 15: 0, 0, 2 and 0." src="docs/cases-dark.svg" width="100%">
+  <img alt="cargo test stops 0 of 20, Clippy with its default lints 1, Clippy with 13 stricter lints 10, rustsure check 18. Nine are stopped only by rustsure, among them the deleted test. Two get past it: an error dropped with let _, and a wrong formula without a test. Good changes stopped by mistake, of 15: 0, 0, 2 and 0." src="docs/cases-dark.svg" width="100%">
 </picture>
 </p>
 
-These cases were made for this project, so `audit` also ran on 600 commits of ten well-known projects that were not used to build it:
+These cases were made for this project, so `audit` (version 0.3.1) also ran on 600 commits of ten well-known projects that were not used to build it:
 
 - 551 pass
 - 41 get a question that is fair in our judgement, such as a new `unwrap()` or a removed test
@@ -58,7 +58,7 @@ These cases were made for this project, so `audit` also ran on 600 commits of te
 
 ## What it misses
 
-It reads text, not types, so a [grouped import](https://github.com/EftodeAndreiFAF242/rustsure/issues/23) can hide a blocking call. An agent can still cheat with `.expect("ok")`, a false reason, or a test that checks nothing. rustsure makes shortcuts visible. It does not replace a review.
+It reads text, not types. An agent can still cheat with `.expect("ok")`, a false reason, or a test that now expects the wrong answer. rustsure makes shortcuts visible. It does not replace a review.
 
 ## In your agent
 
@@ -75,7 +75,7 @@ The agent then looks up crate APIs instead of guessing them, and runs the check 
 
 > Use rustsure to check my last 10 commits. Explain each finding in plain words, I don't read Rust well.
 
-Small models gain the most. In one run for each task, `gpt-oss:20b` on a laptop passed 6 of 43 hidden tests alone, 11 when told to check twice, and 31 led by `rustsure drive`, at 37 minutes a task instead of 4. No run was perfect. `claude-opus-5-6` passed all 43 with and without the skill. [All models](docs/skill.md#does-it-help)
+Small models gain the most. In one run for each task, `gpt-oss:20b` on a laptop passed 6 of 43 hidden tests alone, 11 when told to check twice, and 31 led by `rustsure drive`, at 37 minutes a task instead of 4. No run was perfect. `claude-opus-5-6` passed all 43 with and without the skill. [All models](docs/using-the-skill.md#does-it-help)
 
 ## In CI
 
@@ -89,7 +89,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0 # to compare with the base branch
-      - uses: EftodeAndreiFAF242/rustsure@v0.3.1
+      - uses: EftodeAndreiFAF242/rustsure@v0.4.0
 ```
 
 The findings appear on the changed lines. It needs no token, so pull requests from forks work too.
@@ -101,7 +101,7 @@ The findings appear on the changed lines. It needs no token, so pull requests fr
 | `rustsure check` | format, Clippy, shortcuts and tests, in one report |
 | `rustsure audit` | only the shortcuts, without a build |
 | `rustsure api` | the real signature, in the crate version you use |
-| `rustsure original` | turns the answers of an old Python or TypeScript program [into Rust tests](docs/ports.md) |
+| `rustsure original` | turns the answers of an old Python, TypeScript or JavaScript program [into Rust tests](docs/ports.md) |
 | `rustsure drive` | leads a [local model](docs/local-models.md) step by step: write, check, fix, review |
 
 The checker is [one crate](skills/rustsure/tool) without dependencies, telemetry or network code. It needs Rust 1.74 or newer.

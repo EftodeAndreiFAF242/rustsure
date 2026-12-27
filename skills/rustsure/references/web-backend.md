@@ -1,6 +1,6 @@
 # Web backends
 
-Default stack: `axum` 0.8, `tokio`, `sqlx` 0.9, `serde`, `tower-http` 0.7, `tracing`, `thiserror`. If the project already uses something else, stay with it. The starter in `assets/axum-service/` has all of the points below in place, with tests.
+Default stack: `axum` 0.8, `tokio`, `sqlx` 0.9, `serde`, `tower-http` 0.7, `tracing`, `thiserror`. If the project already uses something else, stay with it. The starter in `assets/axum-service/` shows the shape, the errors, the limits, the shutdown and the tests.
 
 ## Most often wrong
 
@@ -31,7 +31,7 @@ Add a service or repository layer when a handler gets hard to read, not before.
 | `axum::Server::bind(..)` | `TcpListener::bind(..)` and `axum::serve(listener, app)` |
 | `#[async_trait]` on `FromRequestParts` | plain `async fn` |
 | `TimeoutLayer::new(d)` | `TimeoutLayer::with_status_code(StatusCode::REQUEST_TIMEOUT, d)` |
-| sqlx: `query(&format!(..))` | does not compile in 0.9: SQL must be `&'static str`. Use `.bind()` or `QueryBuilder` |
+| sqlx: `query(&format!(..))` | does not compile in 0.9: SQL must be `&'static str`. Use `.bind()` or `QueryBuilder`; `AssertSqlSafe(..)` only for text without user input |
 
 Look up anything else with `rustsure api`.
 
@@ -124,7 +124,7 @@ fn is_duplicate(error: &sqlx::Error) -> bool {
 - `fetch_optional` and `None` mean 404. `fetch_one` turns a missing row into an error, and that becomes a 500.
 - `query!` macros check SQL at build time, but the build then needs a database or the `.sqlx` folder from `cargo sqlx prepare`. `query_as` with a `FromRow` struct needs neither; cover it with tests.
 - Do not hold a transaction or pooled connection while you wait for another service. The pool runs dry and everything stops.
-- SQLite: `:memory:` is a new database per connection, so tests need `max_connections(1)`. Turn on WAL mode and a busy timeout in production.
+- SQLite in tests: `sqlite::memory:` needs `max_connections(1)`. With more, requests at the same time can fail with `database is deadlocked`. In production turn on WAL mode.
 
 ## Before it faces the internet
 
@@ -134,7 +134,7 @@ fn is_duplicate(error: &sqlx::Error) -> bool {
 - Log the cause of a 500 and send the client a neutral message.
 - CORS: name the allowed origins. `CorsLayer::permissive()` is for development.
 - URLs from users that the server will fetch can point to your internal network. Allow known hosts only.
-- Shut down gracefully on SIGTERM, or every deploy cuts requests off.
+- Shut down gracefully on SIGTERM, or every deploy cuts requests off. Set a limit for it: one client that never finishes its request holds up `with_graceful_shutdown` for ever.
 
 ## Tests
 
