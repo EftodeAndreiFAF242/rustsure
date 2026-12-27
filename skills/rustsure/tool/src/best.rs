@@ -103,25 +103,23 @@ pub fn files(root: &Path, diff: &Diff) -> Files {
 }
 
 pub struct Best {
+    /// How the check ended.
+    pub code: u8,
     pub quality: Quality,
     pub report: String,
     files: Files,
 }
 
 impl Best {
-    pub fn remember(
-        root: &Path,
-        diff: &Diff,
-        quality: Quality,
-        report: &str,
-    ) -> Result<Best, String> {
+    pub fn remember(root: &Path, diff: &Diff, code: u8, report: &str) -> Result<Best, String> {
         let files = files(root, diff);
         // Also on the disk, for somebody who stops this program in the middle of a bad round.
         let copy = root.join(FOLDER).join("best");
         std::fs::remove_dir_all(&copy).ok();
         write_all(&copy, &files)?;
         Ok(Best {
-            quality,
+            code,
+            quality: Quality::of(code, report),
             report: report.into(),
             files,
         })

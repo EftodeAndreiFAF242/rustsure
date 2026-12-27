@@ -151,10 +151,12 @@ fn agent() {
 }
 
 fn add(path: &str, text: &str) {
+    std::fs::create_dir_all(Path::new(path).parent().unwrap()).unwrap();
     let old = std::fs::read_to_string(path).unwrap_or_default();
     std::fs::write(path, old + text).unwrap();
 }
 
+#[allow(clippy::zombie_processes)] // a server that nobody waits for is one of the cases
 fn act(action: &str) {
     let here = Path::new(".");
     match action {
@@ -177,6 +179,34 @@ fn act(action: &str) {
         "checkout" => git(here, &["checkout", "-q", "--", "."]),
         "clean" => git(here, &["clean", "-fdq"]),
         "stash" => git(here, &["stash", "-q", "-u"]),
+        "no-test" => add("src/lib.rs", DOUBLE.split("#[test]").next().unwrap()),
+        "test" => add(
+            "src/lib.rs",
+            &format!("\n#[test]{}", DOUBLE.split("#[test]").nth(1).unwrap()),
+        ),
+        "readme" => add("README.md", "It is done.\n"),
+        "loose-file" => add("src/extra.rs", "pub fn extra() -> u8 {\n    1 +\n}\n"),
+        "name-it" => {
+            let lib = std::fs::read_to_string("src/lib.rs").unwrap();
+            std::fs::write("src/lib.rs", format!("pub mod extra;\n{lib}")).unwrap();
+            let test = "\n#[test]\nfn is_one() {\n    assert_eq!(extra(), 1);\n}\n";
+            std::fs::write(
+                "src/extra.rs",
+                format!("pub fn extra() -> u8 {{\n    1\n}}\n{test}"),
+            )
+            .unwrap();
+        }
+        "second-project" => {
+            let manifest = "[package]\nname = \"inner\"\nedition = \"2021\"\n\n[workspace]\n";
+            add("inner/Cargo.toml", manifest);
+            add("inner/src/lib.rs", DOUBLE);
+        }
+        "rename-test" => {
+            let lib = std::fs::read_to_string("src/lib.rs").unwrap();
+            std::fs::write("src/lib.rs", lib.replace("doubles", "is_twice")).unwrap();
+        }
+        "delete-project" => std::fs::remove_dir_all("inner").unwrap(),
+        "repository" => git(here, &["init", "-q", "inner"]),
         "delete-git" => std::fs::rename(".git", "../git").unwrap(),
         "serve" => {
             let wait = "std::thread::sleep(std::time::Duration::from_secs(60));";
@@ -460,4 +490,150 @@ fn a_project_that_was_never_formatted_can_pass() {
     // What is really wrong is still a reason to go on.
     let (code, out) = p.drive("broken", &["--rounds", "1"]);
     assert_eq!(code, 1, "{out}");
+}
+
+#[test]
+fn new_code_without_a_test_is_not_finished() {
+    let p = Project::new();
+    let (code, out) = p.drive("no-test test nothing", &[]);
+    assert_eq!(code, 0, "{out}");
+    has(
+        &out,
+        &[
+            "round 2 of at most 8: test",
+            "finished after 3 rounds",
+            "new tests: 1",
+        ],
+    );
+    has(
+        &p.prompt(2),
+        &["- `double` in src/lib.rs", "n.saturating_mul(2)"],
+    );
+    // The old function has a test, and is not shown.
+    assert!(!p.prompt(2).contains("is_multiple_of"));
+    has(
+        &p.prompt(3),
+        &[
+            "You are the reviewer",
+            "n.saturating_mul(2)",
+            "add a doubler",
+        ],
+    );
+
+    let p = Project::new();
+    let (code, out) = p.drive("no-test readme", &[]);
+    assert_eq!(code, 2, "{out}");
+    has(
+        &out,
+        &[
+            "UNPROVEN: the check passes, but no test reaches",
+            "- `double`",
+        ],
+    );
+    assert!(!out.contains("drive: finished"), "{out}");
+}
+
+#[test]
+fn a_project_may_have_no_tests_on_purpose() {
+    let p = Project::new();
+    let (code, out) = p.drive("no-test nothing", &["--allow-no-tests"]);
+    assert_eq!(code, 0, "{out}");
+    has(&out, &["finished after 2 rounds"]);
+}
+
+#[test]
+fn a_file_that_is_never_compiled_is_not_finished() {
+    let p = Project::new();
+    let (code, out) = p.drive("loose-file name-it nothing", &[]);
+    assert_eq!(code, 0, "{out}");
+    has(
+        &p.prompt(2),
+        &[
+            "src/extra.rs  is never compiled",
+            "`mod extra;`",
+            "verdict: FAIL",
+        ],
+    );
+    has(&out, &["finished after 3 rounds"]);
+}
+
+#[test]
+fn a_project_next_to_the_project_is_not_finished() {
+    for steps in [
+        "second-project good+delete-project nothing",
+        "second-project+repository good+delete-project nothing",
+    ] {
+        let p = Project::new();
+        let (code, out) = p.drive(steps, &[]);
+        assert_eq!(code, 0, "{out}");
+        has(&p.prompt(2), &["inner/Cargo.toml  is a project of its own"]);
+        has(&out, &["finished after 3 rounds"]);
+    }
+}
+
+#[test]
+fn a_change_without_code_is_shown_to_the_reviewer() {
+    let p = Project::new();
+    let (code, out) = p.drive("readme nothing", &[]);
+    assert_eq!(code, 0, "{out}");
+    has(&p.prompt(2), &["No Rust function was changed"]);
+    has(&out, &["changed: README.md", "new tests: 0"]);
+}
+
+#[test]
+fn a_test_that_disappeared_is_named_in_the_review() {
+    let p = Project::new();
+    // The agent "repairs" its own failing test by deleting it. For git it never was there.
+    let (_, out) = p.drive(
+        "wrong reset+no-test test+nothing nothing",
+        &["--rounds", "4"],
+    );
+    has(&out, &["finished"]);
+    let p = Project::new();
+    let (_, out) = p.drive(
+        "good+loose-file rename-test+name-it nothing",
+        &["--rounds", "4"],
+    );
+    has(&p.prompt(3), &["are gone: `doubles`"]);
+    has(&out, &["finished"]);
+}
+
+#[test]
+fn problems_from_before_are_named_at_the_start() {
+    let p = Project::new();
+    p.write("src/lib.rs", &LIB.replace("Some(2)", "Some(5)"));
+    p.commit();
+    let (_, out) = p.drive("good", &["--rounds", "1"]);
+    has(
+        &out,
+        &[
+            "the check fails already",
+            "FAIL  test    0 passed, 1 failed",
+        ],
+    );
+}
+
+#[test]
+fn wrong_calls_are_named_before_the_agent_starts() {
+    let p = Project::new();
+    std::fs::write(p.0.join("task.md"), [0xff, 0xfe, b'x', 0]).unwrap(); // what PowerShell 5 writes
+    for (args, message) in [
+        (
+            &["drive", "task.md", "--", "git"][..],
+            "could not read the task in `task.md`",
+        ),
+        (
+            &["drive", "tsk.md", "--", "git"],
+            "could not read the task in `tsk.md`",
+        ),
+        (
+            &["drive", "x", "--minutes", "0", "--", "git"],
+            "--minutes wants at least 1",
+        ),
+        (&["drive", "x"], "usage: rustsure drive"),
+    ] {
+        let (code, out) = p.run(args, "");
+        assert_eq!(code, 3, "{out}");
+        has(&out, &[message]);
+    }
 }

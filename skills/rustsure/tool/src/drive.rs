@@ -1,4 +1,4 @@
-//! Leads any command-line agent through a task: write, check, fix, review.
+//! Leads any command-line agent through a task: write, check, fix, test, review.
 //!
 //! Small models skip instructions and stop too early. Here the order of the steps
 //! does not depend on the model. Every round is a new, short conversation, so a
@@ -8,11 +8,15 @@ use crate::audit::counted;
 use crate::best::{self, files, Best, Content, Files, Quality};
 use crate::check::{self, Options};
 use crate::{git, init, record, scan};
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
+use work::Work;
+
+mod work;
 
 pub struct Plan<'a> {
     pub task: &'a str,
@@ -25,38 +29,46 @@ pub struct Plan<'a> {
 }
 
 pub fn run(root: &Path, plan: &Plan, options: &Options) -> Result<ExitCode, String> {
-    if plan.task.trim().is_empty() || plan.agent.is_empty() {
-        return Err("usage: rustsure drive \"<task>\" -- <agent command>, for example: rustsure drive \"Add a --json flag\" -- opencode run --model ollama/qwen3.5:9b".into());
-    }
+    let task = readable(plan)?;
     // The agent may commit its work, so compare with where it started.
     let base = start(root, options.base.as_deref());
-    let tidy = check::formatted(root);
+    let project = Project {
+        root,
+        base: base.as_deref(),
+        tidy: check::formatted(root),
+        options,
+    };
     best::build_folder(root)?;
     let (advice, languages) = scan::for_prompt(root)?;
-    let mut original = record::original(root, plan, &languages)?;
-    let task = &with_files(root, plan.task.trim());
-    let me = init::how_to_call(root);
-    let mut reviewed = advice.is_empty();
-    let mut last_report = String::new();
-    let mut best: Option<Best> = None;
-    let mut bad_rounds = 0;
-    let mut idle = 0;
-    let mut round = 1;
-
     // Changes that are there already are not the work of the agent.
-    let before = files(root, &git::diff(root, base.as_deref())?);
-    let mut last_files = before.clone();
+    let mut before = files(root, &project.look()?);
     if !before.is_empty() {
-        let copy = best::copy_for_user(root, &before)?;
-        let files = counted(before.len(), "file");
-        println!("note: {files} with changes that are not committed. A copy is in {copy}. A commit makes it easier to see and undo what the agent does.");
-        for (path, _) in before.iter().filter(|(_, c)| matches!(c, Content::Big(..))) {
-            println!("      {} is too big for the copy", path.display());
+        tell_about_open_work(root, project.base, &before)?;
+    }
+    let known = work::functions_of(&before);
+    let mut seen_tests = project.work(&known)?.tests();
+    let old_tests = seen_tests.clone();
+    let (code, report) = project.quiet_check()?;
+    if code == 1 {
+        println!("note: the check fails already, before the agent has done anything. It will have to repair this too:");
+        for line in report.lines().filter(|l| l.starts_with("  FAIL  ")) {
+            println!("    {}", line.trim());
         }
     }
+    before = files(root, &project.look()?); // now there may be a Cargo.lock
+
+    let mut original = record::original(root, plan, &languages)?;
+    let task = &with_files(root, &task);
+    let me = init::how_to_call(root);
+    let mut last_files = before.clone();
+    let mut last_report = String::new();
+    let mut best: Option<Best> = None;
+    let (mut bad_rounds, mut idle, mut asked_for_tests) = (0, 0, 0);
+    let (mut reviewed, mut finished) = (false, false);
+    let mut round = 1;
 
     let mut step = "write";
-    let mut prompt = write_prompt(task, &advice, &original.facts());
+    let mut prompt = write_prompt(task, &work::outline(root), &advice, &original.facts());
     while round <= plan.rounds {
         println!(
             "\n=== rustsure drive: round {round} of at most {}: {step}",
@@ -66,16 +78,7 @@ pub fn run(root: &Path, plan: &Plan, options: &Options) -> Result<ExitCode, Stri
         let ended_well = ask(root, plan, &prompt)?;
 
         // Models stumble: a broken tool call, or a plan and no work. That is no round.
-        let mut now = files(root, &look(root, base.as_deref())?);
-        let lost = lost(root, base.as_deref(), &before, &last_files, &now);
-        if !lost.is_empty() {
-            println!("\n=== rustsure drive: the agent threw work away that was not committed (git reset, checkout or stash), so it is back:");
-            for (path, _) in &lost {
-                println!("    {}", path.display());
-            }
-            best::write_all(root, &lost)?;
-            now = files(root, &look(root, base.as_deref())?);
-        }
+        let now = project.after_a_round(&before, &last_files)?;
         if now == last_files && !(step == "review" && ended_well) {
             idle += 1;
             let cannot_start = !ended_well && start.elapsed() < Duration::from_secs(10);
@@ -101,66 +104,257 @@ pub fn run(root: &Path, plan: &Plan, options: &Options) -> Result<ExitCode, Stri
             cargo_args: Vec::new(),
             ..*options
         };
-        if tidy {
+        if project.tidy {
             check::format(root)?;
         }
         check::fix(root, &own)?;
 
-        let (mut code, mut report) = check(root, base.as_deref(), options, tidy)?;
+        let (mut code, mut report) = project.check()?;
 
         // One round may break something, for example in the middle of a larger change.
         // If the next one, or the end, does not repair it, the best state comes back.
         let quality = Quality::of(code, &report);
-        let diff = look(root, base.as_deref())?;
         match &best {
             Some(best) if quality.is_worse_than(best.quality) => {
                 bad_rounds += 1;
                 if bad_rounds == 2 || round == plan.rounds {
-                    take_back(root, best, base.as_deref())?;
-                    code = u8::from(best.quality != Quality::Passes);
+                    project.take_back(best)?;
+                    code = best.code;
                     report.clone_from(&best.report);
                     bad_rounds = 0;
                 }
             }
             _ => {
-                best = Some(Best::remember(root, &diff, quality, &report)?);
+                best = Some(Best::remember(root, &project.look()?, code, &report)?);
                 bad_rounds = 0;
             }
         }
 
-        if code == 0 && reviewed {
-            let rounds = counted(round as usize, "round");
-            println!("\n=== rustsure drive: finished after {rounds}");
-            return Ok(ExitCode::SUCCESS);
-        } else if code == 0 {
-            reviewed = true;
-            step = "review";
-            prompt = review_prompt(task, &advice, &original.facts());
+        let facts = original.facts();
+        // None if cargo cannot read the project.
+        let work = project.work(&known).ok();
+        seen_tests.extend(work.iter().flat_map(Work::tests));
+        if let (0 | 2, Some(work)) = (code, &work) {
+            // Some functions without a test are worth one round, a program without any two.
+            let nothing = !options.allow_no_tests && (code == 2 || work.nothing_is_tested());
+            let some = !options.allow_no_tests && !work.untested().is_empty();
+            if (nothing || some) && asked_for_tests < 1 + u32::from(nothing) {
+                asked_for_tests += 1;
+                step = "test";
+                prompt = test_prompt(task, work, &facts);
+            } else if !reviewed {
+                reviewed = true;
+                step = "review";
+                let gone = seen_tests
+                    .difference(&work.tests())
+                    .cloned()
+                    .collect::<Vec<_>>();
+                prompt = review_prompt(task, work, &gone, &advice, &facts);
+            } else {
+                finished = code == 0 && !nothing;
+                break;
+            }
         } else {
             step = "fix";
             // The report names this program as if it were installed.
             let readable = report.replace("`rustsure ", &format!("`{me} "));
-            prompt = fix_prompt(
-                task,
-                &readable,
-                report == last_report,
-                &advice,
-                &original.facts(),
-            );
+            let again = without_ids(&report) == without_ids(&last_report);
+            prompt = fix_prompt(task, &readable, again, &advice, &facts);
             last_report = report;
         }
-        last_files = files(root, &look(root, base.as_deref())?);
+        last_files = files(root, &project.look()?);
         round += 1;
     }
     if let (Some(best), true) = (&best, bad_rounds > 0) {
-        take_back(root, best, base.as_deref())?;
+        project.take_back(best)?;
     }
-    println!(
-        "\n=== rustsure drive: stopped after {}",
-        counted(round.min(plan.rounds) as usize, "round")
-    );
-    let (code, _) = check(root, base.as_deref(), options, tidy)?;
+    let ending = if finished { "finished" } else { "stopped" };
+    let rounds = counted(round.min(plan.rounds) as usize, "round");
+    println!("\n=== rustsure drive: {ending} after {rounds}");
+    let mut code = if finished { 0 } else { project.check()?.0 };
+    if let Ok(work) = project.work(&known) {
+        let tests = work.tests();
+        let new_tests = tests.difference(&old_tests).count();
+        summary(&project.look()?, new_tests);
+        if code == 0 && work.nothing_is_tested() && !options.allow_no_tests {
+            println!(
+                "    UNPROVEN: the check passes, but no test reaches the new code:\n{}",
+                work.untested().trim_end()
+            );
+            code = 2;
+        } else if code == 0 {
+            println!("    The check passes. It cannot know if the task is done, so read the changes before you use them.");
+        }
+    }
     Ok(ExitCode::from(code))
+}
+
+/// The task as text, or what is wrong with the call.
+fn readable(plan: &Plan) -> Result<String, String> {
+    // Notepad and PowerShell put this mark at the start of a file.
+    let task = plan.task.trim_start_matches('\u{feff}').trim();
+    if task.is_empty() || plan.agent.is_empty() {
+        return Err("usage: rustsure drive \"<task>\" -- <agent command>, for example: rustsure drive \"Add a --json flag\" -- opencode run --model ollama/qwen3.5:9b".into());
+    }
+    if plan.limit.is_zero() {
+        return Err("--minutes wants at least 1".into());
+    }
+    let is_file_name = task.ends_with(".md") || task.ends_with(".txt");
+    if is_file_name && !task.contains(char::is_whitespace) {
+        return Err(format!(
+            "could not read the task in `{task}`. Is it there, and is it UTF-8 text?"
+        ));
+    }
+    Ok(task.into())
+}
+
+fn tell_about_open_work(root: &Path, base: Option<&str>, before: &Files) -> Result<(), String> {
+    let copy = best::copy_for_user(root, before)?;
+    let files = counted(before.len(), "file");
+    if base.is_some() {
+        println!("note: {files} with changes that are not committed. A copy is in {copy}. A commit makes it easier to see and undo what the agent does.");
+    } else {
+        println!("note: this project has no commit, so the check takes all of its code for new, and cannot see if a test is deleted.");
+        println!("      Better: stop, then `git init`, `git add -A`, `git commit -m start`, and start again. A copy of {files} is in {copy}.");
+    }
+    for (path, _) in before.iter().filter(|(_, c)| matches!(c, Content::Big(..))) {
+        println!("      {} is too big for the copy", path.display());
+    }
+    Ok(())
+}
+
+fn summary(diff: &git::Diff, new_tests: usize) {
+    const MOST: usize = 12;
+    let names = diff.changes.iter().map(|c| c.path.display().to_string());
+    let names: Vec<String> = names.collect();
+    let more = match names.len().saturating_sub(MOST) {
+        0 => String::new(),
+        more => format!(" and {more} more"),
+    };
+    let shown = names[..names.len().min(MOST)].join(", ");
+    println!("    changed: {shown}{more}");
+    println!("    new tests: {new_tests}");
+}
+
+/// A report without what is different in every run: `thread 'a::b' (1234) panicked at`.
+fn without_ids(report: &str) -> String {
+    let lines = report.lines().skip(1).map(|line| {
+        let parts = line
+            .split_once("' (")
+            .zip(line.split_once(") panicked at "));
+        let line = parts.map_or(line.into(), |((name, _), (_, place))| {
+            format!("{name}' panicked at {place}")
+        });
+        line + "\n"
+    });
+    lines.collect()
+}
+
+/// What stays the same during a run.
+struct Project<'a> {
+    root: &'a Path,
+    /// The commit that the work is compared with, if there is one.
+    base: Option<&'a str>,
+    /// Was it formatted before?
+    tidy: bool,
+    options: &'a Options,
+}
+
+impl Project<'_> {
+    /// What has changed since the start. The agent can break this.
+    fn look(&self) -> Result<git::Diff, String> {
+        git::diff(self.root, self.base).map_err(|e| match self.base {
+            Some(_) if git::head(self.root).is_none() => {
+                "the agent has deleted or broken the git repository of this project (`.git`). \
+                 The files are as the agent left them"
+                    .into()
+            }
+            _ => e,
+        })
+    }
+
+    fn work(&self, known: &HashSet<String>) -> Result<Work, String> {
+        Work::read(self.root, &self.look()?, known)
+    }
+
+    fn take_back(&self, best: &Best) -> Result<(), String> {
+        println!(
+            "\n=== rustsure drive: that made it worse, so the better state from before is back"
+        );
+        println!("    (the files that were taken back are in target/rustsure/taken-back)");
+        best.restore(self.root, &self.look()?, self.base)
+    }
+
+    /// The changed files, after some repairs that need no agent.
+    fn after_a_round(&self, before: &Files, last: &Files) -> Result<Files, String> {
+        let mut now = files(self.root, &self.look()?);
+        let old = |path: &Path| before.iter().any(|(p, _)| p == path);
+        for (path, _) in now.clone().iter().filter(|(path, _)| !old(path)) {
+            let inner = self.root.join(path).join(".git");
+            if inner.exists() {
+                // Git shows nothing of what is in there, so nobody would check it.
+                let place = self.root.join("target/rustsure/taken-back").join(path);
+                println!("note: the agent made a git repository of its own in {}. Its .git is now in target/rustsure/taken-back", path.display());
+                std::fs::create_dir_all(&place)
+                    .and_then(|()| std::fs::rename(&inner, place.join(".git")))
+                    .map_err(|e| format!("could not move {}: {e}", inner.display()))?;
+                now = files(self.root, &self.look()?);
+            }
+        }
+        let lost = lost(self.root, self.base, before, last, &now);
+        if !lost.is_empty() {
+            println!("\n=== rustsure drive: the agent threw work away that was not committed (git reset, checkout or stash), so it is back:");
+            for (path, _) in &lost {
+                println!("    {}", path.display());
+            }
+            best::write_all(self.root, &lost)?;
+            now = files(self.root, &self.look()?);
+        }
+        Ok(now)
+    }
+
+    /// Runs the check and prints its report.
+    fn check(&self) -> Result<(u8, String), String> {
+        let (code, report) = self.quiet_check()?;
+        print!("{report}");
+        Ok((code, report))
+    }
+
+    fn quiet_check(&self) -> Result<(u8, String), String> {
+        let (mut code, mut report) = run_check(self)?;
+        if let Some(running) = blocked_by(&report).filter(|_| cfg!(windows)) {
+            println!("note: {running} was still running, so it could not be built again. It is stopped now");
+            stop(running)?;
+            (code, report) = run_check(self)?;
+        }
+        if !self.tidy {
+            // The agent cannot repair that without a change in every old file.
+            report = report.replace(
+                "  FAIL  fmt     run `cargo fmt --all`\n",
+                "  skip  fmt     this project was not formatted before\n",
+            );
+            if code == 1 && !report.lines().any(|line| line.starts_with("  FAIL  ")) {
+                let none = report.lines().any(|line| line.starts_with("  none  test"));
+                let unproven = none && !self.options.allow_no_tests;
+                code = if unproven { 2 } else { 0 };
+                let verdict = if unproven { "UNPROVEN" } else { "PASS" };
+                report = report.replace("verdict: FAIL", &format!("verdict: {verdict}"));
+            }
+        }
+        let missed = match code {
+            0..=2 => work::not_compiled(self.root, &self.look()?)?,
+            _ => Vec::new(), // cargo cannot even read the project
+        };
+        if !missed.is_empty() {
+            code = 1;
+            let (stages, _) = report.split_once("verdict: ").unwrap_or((&report, ""));
+            let missed: String = missed.iter().map(|m| format!("        {m}\n")).collect();
+            report = format!(
+                "{stages}  FAIL  files   not a part of the project\n{missed}verdict: FAIL\n"
+            );
+        }
+        Ok((code, report))
+    }
 }
 
 /// The commit that the work is compared with. A branch can move on while the agent
@@ -182,18 +376,6 @@ fn start(root: &Path, base: Option<&str>) -> Option<String> {
     })
 }
 
-/// What has changed since the start. The agent can break this.
-fn look(root: &Path, base: Option<&str>) -> Result<git::Diff, String> {
-    git::diff(root, base).map_err(|e| match base {
-        Some(_) if git::head(root).is_none() => {
-            "the agent has deleted or broken the git repository of this project (`.git`). \
-             The files are as the agent left them"
-                .into()
-        }
-        _ => e,
-    })
-}
-
 /// Work that `git reset --hard`, `git checkout` or `git stash` threw away in this round.
 /// Nobody can bring back what was never committed. A file that the agent writes new, or
 /// deletes by itself, is its own decision.
@@ -212,12 +394,6 @@ fn lost(root: &Path, base: Option<&str>, before: &Files, last: &Files, now: &Fil
     }
     let users = before.iter().filter(gone);
     users.filter(|(path, _)| in_commit(path)).cloned().collect()
-}
-
-fn take_back(root: &Path, best: &Best, base: Option<&str>) -> Result<(), String> {
-    println!("\n=== rustsure drive: that made it worse, so the better state from before is back");
-    println!("    (the files that were taken back are in target/rustsure/taken-back)");
-    best.restore(root, &look(root, base)?, base)
 }
 
 /// The files that the task names, such as the original of a port. A small model
@@ -244,7 +420,7 @@ fn with_files(root: &Path, task: &str) -> String {
     text
 }
 
-fn write_prompt(task: &str, advice: &str, facts: &str) -> String {
+fn write_prompt(task: &str, outline: &str, advice: &str, facts: &str) -> String {
     // Tests that a small model invents for a port are wrong as often as the port is.
     let tests = if facts.is_empty() {
         "Write tests as well: for empty, negative, very large and non-ASCII input, and for errors. \
@@ -253,8 +429,7 @@ fn write_prompt(task: &str, advice: &str, facts: &str) -> String {
         "Write no tests for the calls in the list below, only the code. Run `cargo check` before you finish."
     };
     let mut prompt = format!(
-        "{task}\n\n\
-         This is a Rust project. Read the files that matter first, then edit the files. {tests}\n"
+        "{task}\n\n{outline} Read the files that matter first, then edit the files. {tests}\n"
     );
     if !advice.is_empty() {
         prompt += &format!("\nThese mistakes are made most often in this kind of project. Avoid each of them:\n{advice}");
@@ -265,11 +440,10 @@ fn write_prompt(task: &str, advice: &str, facts: &str) -> String {
 fn fix_prompt(task: &str, report: &str, again: bool, advice: &str, facts: &str) -> String {
     // The way to keep a line comes only when fixing did not work. Otherwise a small
     // model takes it every time.
-    let report: String = report
+    let lines = report
         .lines()
-        .filter(|line| again || !line.contains("rustsure: ok"))
-        .map(|line| format!("{line}\n"))
-        .collect();
+        .filter(|line| again || !line.contains("rustsure: ok"));
+    let report = shortened(lines);
     let again = if again {
         "Your last change did not solve it: the report is the same as before. Read the code again and solve it in a different way.\n"
     } else {
@@ -292,6 +466,7 @@ fn fix_prompt(task: &str, report: &str, again: bool, advice: &str, facts: &str) 
          Report of the check:\n{report}\n{again}\
          Read the files, then fix the cause of every problem in the report. \
          If an edit of a file fails, read the file again, or write the whole file new. \
+         If a test fails, let the task decide what is wrong: the code or the test. \
          Keep the names, the parameters and the types that the task asks for. \
          {tests}, do not silence warnings, do not use `unwrap()` outside tests. \
          Run `cargo test` before you finish.\n\n{advice}\
@@ -299,14 +474,86 @@ fn fix_prompt(task: &str, report: &str, again: bool, advice: &str, facts: &str) 
     )
 }
 
-fn review_prompt(task: &str, advice: &str, facts: &str) -> String {
+/// A failed comparison of two long texts would fill the context of a small model.
+fn shortened<'a>(lines: impl Iterator<Item = &'a str>) -> String {
+    const LONGEST_LINE: usize = 400;
+    const MOST_BYTES: usize = 16_000;
+    let mut text = String::new();
+    for line in lines {
+        if text.len() + line.len().min(LONGEST_LINE) > MOST_BYTES {
+            return text + "... (cut, solve these first)\n";
+        }
+        match line.char_indices().nth(LONGEST_LINE) {
+            Some((end, _)) => text += &format!("{} ... (cut)\n", &line[..end]),
+            None => text += &format!("{line}\n"),
+        }
+    }
+    text
+}
+
+fn test_prompt(task: &str, work: &Work, facts: &str) -> String {
+    let missing = work.untested();
+    let which = if missing.is_empty() {
+        "but it has no test that runs.".to_string()
+    } else {
+        format!("but no test reaches these functions:\n\n{missing}")
+    };
+    let program = work.programs().first().map_or(String::new(), |name| {
+        format!(
+            "To test the program as a whole, start it from a file in `tests/`, \
+             with `std::process::Command::new(env!(\"CARGO_BIN_EXE_{name}\"))`. "
+        )
+    });
+    format!(
+        "The Rust code in this folder was written for the task below. It compiles, {which}\n\
+         This is the code:\n\n{}\
+         Write these tests now. Unit tests go to the end of the same file, into \
+         `#[cfg(test)] mod tests {{ use super::*; ... }}`, each with `#[test]`, \
+         or `#[tokio::test]` if the function is async and the project uses tokio. {program}\n\n\
+         For every function: one normal case, then unusual input (empty, negative, very large, non-ASCII), \
+         then the errors. What a test expects comes from the task, not from what the code does now. \
+         If a test shows a mistake in the code, correct the code. Change nothing else. \
+         Run `cargo test` before you finish.\n\n\
+         The task was:\n{task}\n{facts}",
+        work.code(true)
+    )
+}
+
+fn review_prompt(task: &str, work: &Work, gone: &[String], advice: &str, facts: &str) -> String {
+    let code = work.code(false);
+    let code = if code.is_empty() {
+        "No Rust function was changed or added so far. Is that right for this task?\n\n".into()
+    } else {
+        format!("This is the new code, without its tests:\n\n{code}")
+    };
+    let mut open = String::new();
+    if !work.untested().is_empty() {
+        let missing = work.untested();
+        open += &format!("No test reaches these functions. Write one for each:\n{missing}\n");
+    }
+    if !gone.is_empty() {
+        let gone = gone.join("`, `");
+        open += &format!("These tests were there before, and are gone: `{gone}`. If one was deleted because it failed, write it again and correct the code.\n\n");
+    }
+    let list = if advice.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "2. The usual mistakes. Then go through this list, one point at a time. For each point find the lines it is about, \
+             and decide: is this mistake in the code? If it is, fix it and add a test that would have found it.\n{advice}\n"
+        )
+    };
     format!(
         "The Rust code in this folder was written for the task below. It compiles and its tests pass, \
-         but the tests were written by the same author, so they can contain the same mistake.\n\n\
-         Read the code. Then go through this list, one point at a time. For each point find the lines it is about, \
-         and decide: is this mistake in the code? If it is, fix it and add a test that would have found it.\n{advice}\n\
-         If everything is right, change nothing.\n\n\
-         The task was:\n{task}\n{facts}"
+         but the tests were written by the same author, so they can contain the same mistake. \
+         You are the reviewer: do not trust the code, and do not trust its tests.\n\n\
+         The task was:\n{task}\n\n{code}{open}\
+         1. The task. Go through it one sentence at a time. For everything that it asks for \
+         (names, types, results, exact texts, order, limits, errors) find the line that does it, and a test that proves it. \
+         If the code does something else, or nothing, correct it. If only the test is missing, write it.\n\n\
+         {list}\
+         Answer with one short line for each sentence and each point: where it is in the code, and `right` or `corrected`. \
+         If everything is right, change nothing. If you changed something, run `cargo test` before you finish.\n{facts}"
     )
 }
 
@@ -482,38 +729,6 @@ pub fn program(name: &str) -> PathBuf {
     }
 }
 
-/// Runs the check and prints its report. `tidy`: the project was formatted at the start.
-fn check(
-    root: &Path,
-    base: Option<&str>,
-    options: &Options,
-    tidy: bool,
-) -> Result<(u8, String), String> {
-    let (mut code, mut report) = run_check(root, base, options)?;
-    if let Some(running) = blocked_by(&report).filter(|_| cfg!(windows)) {
-        println!(
-            "note: {running} was still running, so it could not be built again. It is stopped now"
-        );
-        stop(running)?;
-        (code, report) = run_check(root, base, options)?;
-    }
-    if !tidy {
-        // The agent cannot repair that without a change in every old file.
-        report = report.replace(
-            "  FAIL  fmt     run `cargo fmt --all`\n",
-            "  skip  fmt     this project was not formatted before\n",
-        );
-        if code == 1 && !report.lines().any(|line| line.starts_with("  FAIL  ")) {
-            let ran = !report.lines().any(|line| line.starts_with("  none  test"));
-            code = if ran || options.allow_no_tests { 0 } else { 2 };
-            let verdict = if code == 0 { "PASS" } else { "UNPROVEN" };
-            report = report.replace("verdict: FAIL", &format!("verdict: {verdict}"));
-        }
-    }
-    print!("{report}");
-    Ok((code, report))
-}
-
 /// A server that the agent has started and forgotten blocks the build on Windows, because
 /// its file cannot be replaced. No agent finds that out from the message of cargo.
 fn stop(program: &str) -> Result<(), String> {
@@ -542,12 +757,13 @@ fn blocked_by(report: &str) -> Option<&str> {
 }
 
 /// Starts this program again, to get the report as text.
-fn run_check(root: &Path, base: Option<&str>, options: &Options) -> Result<(u8, String), String> {
+fn run_check(project: &Project) -> Result<(u8, String), String> {
+    let options = project.options;
     let me = std::env::current_exe().map_err(|e| e.to_string())?;
     let mut command = Command::new(me);
-    command.arg("check").current_dir(root);
+    command.arg("check").current_dir(project.root);
     command.args(["--timeout", &options.timeout.as_secs().to_string()]);
-    if let Some(base) = base {
+    if let Some(base) = project.base {
         command.args(["--base", base]);
     }
     if options.allow_no_tests {
@@ -557,14 +773,11 @@ fn run_check(root: &Path, base: Option<&str>, options: &Options) -> Result<(u8, 
         command.arg("--allow-fewer-tests");
     }
     let out = command.output().map_err(|e| e.to_string())?;
-    let code = out
-        .status
-        .code()
-        .and_then(|c| u8::try_from(c).ok())
-        .unwrap_or(3);
+    let code = out.status.code().and_then(|c| u8::try_from(c).ok());
     // A Cargo.toml that cargo cannot read is on stderr. The agent did that, so it has to know.
     let report = String::from_utf8_lossy(&out.stdout).into_owned();
-    Ok((code, report + &String::from_utf8_lossy(&out.stderr)))
+    let report = report + &String::from_utf8_lossy(&out.stderr);
+    Ok((code.unwrap_or(3), report))
 }
 
 #[cfg(test)]
@@ -616,6 +829,24 @@ mod tests {
         std::thread::sleep(Duration::from_secs(3));
         assert_eq!(size(), before, "something still runs");
         std::fs::remove_file(&beat).unwrap();
+    }
+
+    #[test]
+    fn the_same_report_is_recognised() {
+        let report = |files, id| {
+            format!("rustsure 1 | {files} changed files\n  FAIL  test\n    thread 'a::b' ({id}) panicked at src/a.rs:3:5:\n    left: 1 (one)\n")
+        };
+        assert_eq!(without_ids(&report(1, 77)), without_ids(&report(2, 1234)));
+        let other = report(1, 77).replace("left: 1", "left: 2");
+        assert_ne!(without_ids(&report(1, 77)), without_ids(&other));
+    }
+
+    #[test]
+    fn a_long_report_is_cut() {
+        let long = format!("left: \u{e9}{}", "x".repeat(5000));
+        let text = shortened([long.as_str(), "right"].into_iter());
+        assert!(text.len() < 500 && text.ends_with("(cut)\nright\n"));
+        assert!(shortened(std::iter::repeat("a line of the report").take(9000)).len() < 17_000);
     }
 
     #[test]
