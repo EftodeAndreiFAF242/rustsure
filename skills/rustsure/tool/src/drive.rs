@@ -67,7 +67,7 @@ pub fn run(root: &Path, plan: &Plan, options: &Options) -> Result<ExitCode, Stri
     let mut last_report = String::new();
     let mut best: Option<Best> = None;
     let (mut bad_rounds, mut idle, mut asked_for_tests) = (0, 0, 0);
-    let (mut reviewed, mut finished) = (false, false);
+    let (mut reviews, mut finished) = (0, false);
     let mut round = 1;
 
     let mut step = "write";
@@ -117,6 +117,7 @@ pub fn run(root: &Path, plan: &Plan, options: &Options) -> Result<ExitCode, Stri
         // One round may break something, for example in the middle of a larger change.
         // If the next one, or the end, does not repair it, the best state comes back.
         let quality = Quality::of(code, &report);
+        let mut taken_back = false;
         match &best {
             Some(best) if quality.is_worse_than(best.quality) => {
                 bad_rounds += 1;
@@ -125,6 +126,7 @@ pub fn run(root: &Path, plan: &Plan, options: &Options) -> Result<ExitCode, Stri
                     code = best.code;
                     report.clone_from(&best.report);
                     bad_rounds = 0;
+                    taken_back = true;
                 }
             }
             _ => {
@@ -145,13 +147,14 @@ pub fn run(root: &Path, plan: &Plan, options: &Options) -> Result<ExitCode, Stri
                 asked_for_tests += 1;
                 step = "test";
                 prompt = test_prompt(task, work, &facts);
-            } else if !reviewed {
-                reviewed = true;
+            } else if reviews == 0 || (reviews == 1 && taken_back) {
+                // What a review found is lost if its changes were taken back. So once more.
+                reviews += 1;
                 step = "review";
                 let gone = what_is_gone(&old, &seen_tests, work);
                 prompt = review_prompt(task, work, &gone, &advice, &facts);
             } else {
-                finished = code == 0 && !nothing;
+                finished = code == 0 && !nothing && !taken_back;
                 break;
             }
         } else {
@@ -225,7 +228,8 @@ fn tell_about_open_work(root: &Path, base: Option<&str>, before: &Files) -> Resu
 
 fn summary(diff: &git::Diff, new_tests: usize) {
     const MOST: usize = 12;
-    let names = diff.changes.iter().map(|c| c.path.display().to_string());
+    let names = diff.changes.iter();
+    let names = names.map(|c| c.path.to_string_lossy().replace('\\', "/"));
     let names: Vec<String> = names.collect();
     let more = match names.len().saturating_sub(MOST) {
         0 => String::new(),

@@ -332,6 +332,27 @@ fn a_deleted_manifest_comes_back() {
     assert_eq!(p.read("Cargo.toml"), manifest);
 }
 
+/// What the review found is lost when its changes do not compile.
+#[test]
+fn a_review_that_was_taken_back_happens_once_more() {
+    let p = Project::new();
+    let (code, out) = p.drive("good broken broken nothing", &[]);
+    assert_eq!(code, 0, "{out}");
+    has(
+        &out,
+        &[
+            "better state from before is back",
+            "finished after 4 rounds",
+        ],
+    );
+    has(&p.prompt(4), &["You are the reviewer"]);
+    // It does not go on for ever, and that is not called finished.
+    let p = Project::new();
+    let (_, out) = p.drive("good broken", &[]);
+    has(&out, &["stopped after 5 rounds"]);
+    assert!(!p.read("src/lib.rs").contains("broken"), "{out}");
+}
+
 /// The usual accident when a small model writes a whole file new.
 #[test]
 fn a_function_that_disappeared_is_named_in_the_review() {
