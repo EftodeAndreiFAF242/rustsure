@@ -28,6 +28,9 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+      - name: The script of the action, for all events and checkouts
+        shell: bash
+        run: bash "$GITHUB_WORKSPACE/.github/action-test.sh"
 
   oldest-rust:
     runs-on: ubuntu-latest
@@ -130,3 +133,14 @@ jobs:
         run: |
           test "${{ steps.bad.outcome }}" = failure
           grep -q '^::error file=src/lib.rs,line=15,title=rustsure%3A unwrap::' "$RUNNER_TEMP/rustsure.txt"
+
+  the-action-in-a-container: # other paths, and files that belong to another user
+    runs-on: ubuntu-latest
+    container: rust
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./
+        with:
+          base: HEAD
+          command: audit
+          args: --dir skills/rustsure/tool
