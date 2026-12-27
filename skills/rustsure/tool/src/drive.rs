@@ -360,20 +360,13 @@ impl Project<'_> {
 /// The commit that the work is compared with. A branch can move on while the agent
 /// works, and what is new there is not ours, so take the point where this work left it.
 fn start(root: &Path, base: Option<&str>) -> Option<String> {
-    let Some(base) = base else {
-        return git::head(root);
-    };
-    let out = Command::new("git")
-        .args(["merge-base", base, "HEAD"])
-        .current_dir(root)
-        .output();
-    let commit = out.map_or_else(|_| Vec::new(), |out| out.stdout);
-    let commit = String::from_utf8_lossy(&commit).trim().to_string();
-    Some(if commit.is_empty() {
-        base.into()
-    } else {
-        commit
-    })
+    match base {
+        // An unknown name stays as it is. The check says what is wrong with it.
+        Some(base) => {
+            Some(git::start(root, Some(base)).map_or_else(|_| base.into(), |(_, commit)| commit))
+        }
+        None => git::head(root),
+    }
 }
 
 /// Work that `git reset --hard`, `git checkout` or `git stash` threw away in this round.
@@ -854,8 +847,11 @@ mod tests {
             "See Cargo.toml and tests/gate.rs, tool/src/drive.rs.",
         );
         assert!(text.contains("in the folder `tool`") && text.contains("```\n[package]"));
-        std::fs::write(root.join("target/long.txt"), "word ".repeat(5000)).unwrap();
-        let text = with_files(root, None, "See target/long.txt");
+        let folder = std::env::temp_dir().join(format!("rustsure-long-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("long.txt"), "word ".repeat(5000)).unwrap();
+        let text = with_files(&folder, None, "See long.txt");
+        std::fs::remove_dir_all(&folder).unwrap();
         assert!(text.contains("too long to show it here (25000 bytes)"));
     }
 
