@@ -53,6 +53,31 @@ pub fn sign(root: &Path) -> Option<String> {
     found
 }
 
+/// The first file and word that depend on the day, for example "legacy/age.py uses `today()`".
+pub fn clock(root: &Path) -> Option<String> {
+    const WORDS: [&str; 7] = [
+        "today()",
+        "now()",
+        "time.time()",
+        "localtime()",
+        "gmtime()",
+        "Date.now()",
+        "new Date()",
+    ];
+    let mut found = None;
+    git::walk(root, &mut |path| {
+        let end = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        if found.is_none() && (PYTHON_FILES.contains(&end) || SCRIPT_FILES.contains(&end)) {
+            let text = std::fs::read(path).unwrap_or_default();
+            let text = String::from_utf8_lossy(&text);
+            let word = WORDS.iter().find(|word| text.contains(*word));
+            let name = path.strip_prefix(root).unwrap_or(path).display();
+            found = word.map(|word| format!("{name} uses `{word}`"));
+        }
+    });
+    found
+}
+
 fn in_python(text: &str) -> Option<String> {
     let mut other_names = Vec::new(); // `import os as o`
     let mut quote = "";

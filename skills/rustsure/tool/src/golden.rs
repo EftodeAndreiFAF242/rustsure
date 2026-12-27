@@ -2,497 +2,515 @@
 //!
 //! `price(2.5) => "2.50"` is known from the original, and `pub fn price(x: f64) ->
 //! String` stands in the port. Together they are a test. The signature decides how
-//! a value is written. What does not fit into the Rust types is left out.
+//! a value is written. What does not fit into the Rust types is left out, and the
+//! report says so.
+
+mod source;
+mod values;
 
 use crate::api;
 use crate::json::Json;
-use crate::lex;
-use std::collections::BTreeMap;
+use source::{has_word, Kind, Source};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use values::Values;
 
 const FILE: &str = "tests/original_behaviour.rs";
+/// What was written the last time, to see what the user has changed since.
+const COPY: &str = "target/rustsure/original_behaviour.rs";
 const FIRST_LINE: &str = "//! What the original program really answers, written down by rustsure.";
 /// More calls than this per function only repeat what is known.
 const MOST_CALLS: usize = 40;
-const LONGEST_CALL: usize = 400;
+const LONGEST_CALL: usize = 1000;
 
-/// One call of the original, and its answer. An error is text.
+pub const NO_FUNCTION: &str = "the library has no public function of this name";
+
+/// One call of the original, and what came of it.
 pub struct Case {
     pub name: String,
-    pub args: Vec<Json>,
-    pub answer: Result<Json, String>,
+    args: Vec<Json>,
+    /// The same with the default values, if the original has some.
+    all: Vec<Json>,
+    answer: Answer,
+    prints: bool,
+}
+
+enum Answer {
+    Value(Json),
+    Error(String),
+    /// It never ended, for example.
+    Nothing(String),
+    /// Another answer when it is called again. That is true for the whole function.
+    Changes,
 }
 
 /// Reads the lines that the recorder has written.
 pub fn read(text: &str) -> Vec<Case> {
     let case = |line: &str| {
         let line = Json::parse(line)?;
-        let answer = match line.get("error") {
-            Json::Str(error) => Err(error.clone()),
-            _ => Ok(line.get("answer").clone()),
+        let answer = match (line.get("error"), line.get("nothing"), line.get("changes")) {
+            (Json::Str(error), _, _) => Answer::Error(error.clone()),
+            (_, Json::Str(why), _) => Answer::Nothing(why.clone()),
+            (_, _, Json::Str(_)) => Answer::Changes,
+            _ => Answer::Value(line.get("answer").clone()),
         };
         Some(Case {
             name: snake(line.get("name").str()),
             args: line.get("args").list().to_vec(),
+            all: line.get("all").list().to_vec(),
             answer,
+            prints: line.get("prints").is_true(),
         })
     };
     text.lines().filter_map(case).collect()
 }
 
 /// The tests that were written.
+#[derive(Default)]
 pub struct Tests {
     pub file: PathBuf,
+    /// 0 if there is no test yet, and then there is no file.
     pub calls: usize,
     /// Functions of the original for which no test could be written.
     pub missing: Vec<String>,
+    /// What is not compared, and why. One line each.
+    pub notes: Vec<String>,
 }
 
-/// Writes the tests into the package that has these functions. None if there is no
-/// such package yet, or if the tests would not compile.
-pub fn write(root: &Path, cases: &[Case]) -> Result<Option<Tests>, String> {
+/// Writes the tests into the package that has these functions. With `keep`, calls that
+/// the user has deleted from the file stay out.
+pub fn write(root: &Path, cases: &[Case], keep: bool) -> Result<Tests, String> {
     let meta = api::metadata(root, &["--no-deps"])?;
-    for package in meta.get("packages").list() {
-        let is_lib = |target: &&Json| target.get("kind").list().iter().any(|k| k.str() == "lib");
-        let Some(lib) = package.get("targets").list().iter().find(is_lib) else {
-            continue;
-        };
-        let source = Source::read(Path::new(lib.get("src_path").str()));
-        let krate = lib.get("name").str().replace('-', "_");
-        let Some((text, calls, missing)) = source.tests(&krate, cases) else {
-            continue;
-        };
-        let manifest = Path::new(package.get("manifest_path").str());
-        let folder = manifest.parent().unwrap_or(root);
-        let file = folder.join(FILE);
-        let old = std::fs::read_to_string(&file).unwrap_or_default();
-        if !old.is_empty() && !old.starts_with(FIRST_LINE) {
-            return Ok(None); // somebody else's file
+    let packages = meta.get("packages").list().iter();
+    let libs: Vec<(PathBuf, String, Source)> = packages.filter_map(library).collect();
+    if libs.is_empty() {
+        return Ok(Tests {
+            notes: vec![no_library(&meta)],
+            ..Tests::default()
+        });
+    }
+    let drafts = libs
+        .iter()
+        .map(|(folder, krate, source)| (folder, Draft::new(source, krate, cases)));
+    let Some((folder, mut draft)) = drafts.max_by_key(|(_, draft)| draft.count()) else {
+        return Ok(Tests::default());
+    };
+
+    let file = folder.join(FILE);
+    let old = std::fs::read_to_string(&file).unwrap_or_default();
+    let mut edits = Edits::default();
+    if !old.is_empty() && !old.starts_with(FIRST_LINE) {
+        let note = format!("{FILE} is a file of your own, so it stays as it is. Give it another name to get these tests");
+        return Ok(Tests {
+            notes: vec![note],
+            ..Tests::default()
+        });
+    }
+    let copy = root.join(COPY);
+    if let (true, Ok(before)) = (keep && !old.is_empty(), std::fs::read_to_string(&copy)) {
+        edits = draft.keep_edits(root, &before, &old)?;
+    }
+    let save = |path: &Path, text: &str| {
+        std::fs::create_dir_all(path.parent().unwrap_or(root))
+            .and_then(|()| std::fs::write(path, text))
+            .map_err(|e| format!("could not write {}: {e}", path.display()))
+    };
+    // What does not compile is taken out, a few lines at a time. If the port itself does
+    // not compile yet, the errors are in other files, and the tests stay.
+    for _ in 0..12 {
+        if draft.count() == 0 {
+            break;
         }
-        std::fs::create_dir_all(folder.join("tests"))
-            .and_then(|()| std::fs::write(&file, text))
-            .map_err(|e| format!("could not write {}: {e}", file.display()))?;
-        let builds = |what: &[&str]| {
-            Command::new("cargo")
-                .args(["check", "-q", "--manifest-path"])
-                .arg(manifest)
-                .args(what)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|status| status.success())
-        };
-        if !builds(&["--test", "original_behaviour"]) && builds(&["--lib"]) {
-            // The port is fine, so these tests are not. That must not become its problem.
+        save(&file, &draft.text())?;
+        let errors = compile_errors(folder);
+        if errors.is_empty() || !draft.leave_out(&errors) {
+            break;
+        }
+    }
+    if draft.count() == 0 {
+        if !old.is_empty() || file.is_file() {
             std::fs::remove_file(&file).map_err(|e| format!("{}: {e}", file.display()))?;
-            return Ok(None);
         }
-        return Ok(Some(Tests {
-            file: PathBuf::from(file.strip_prefix(root).unwrap_or(&file)),
-            calls,
-            missing,
-        }));
+        return Ok(draft.report(PathBuf::new()));
     }
-    Ok(None)
+    let mut tests = draft.report(PathBuf::from(file.strip_prefix(root).unwrap_or(&file)));
+    tests.notes.extend(edits.notes);
+    // Next time, a call that is in the copy and not in the file is one that the user deleted.
+    for (name, lines) in edits.deleted {
+        if let Some(group) = draft.groups.get_mut(name.as_str()) {
+            group.lines.extend(lines);
+        }
+    }
+    save(&copy, &draft.text())?;
+    Ok(tests)
 }
 
-#[derive(Debug, PartialEq)]
-struct Function {
-    module: String,
-    params: Vec<String>,
-    returns: String,
+/// The folder, the name and the code of a package that a test can call.
+fn library(package: &Json) -> Option<(PathBuf, String, Source)> {
+    let kinds = |target: &&Json| {
+        let kinds = target.get("kind").list();
+        kinds.iter().any(|k| ["lib", "rlib"].contains(&k.str()))
+    };
+    let lib = package.get("targets").list().iter().find(kinds)?;
+    let manifest = Path::new(package.get("manifest_path").str());
+    Some((
+        manifest.parent()?.to_path_buf(),
+        lib.get("name").str().replace('-', "_"),
+        Source::read(Path::new(lib.get("src_path").str())),
+    ))
 }
 
-struct Struct {
-    fields: Vec<(String, String)>,
-    /// Has `Debug` and `PartialEq`, so a test can compare it.
-    comparable: bool,
+fn no_library(meta: &Json) -> String {
+    let targets = meta.get("packages").list().iter();
+    let mut kinds = targets
+        .flat_map(|p| p.get("targets").list())
+        .flat_map(|t| t.get("kind").list());
+    if kinds.any(|k| k.str() == "cdylib") {
+        return "a test cannot call a `cdylib`. Write `crate-type = [\"cdylib\", \"rlib\"]` in Cargo.toml".into();
+    }
+    "a test can only call a library, and this package has only a program. Put the functions into src/lib.rs, \
+     and call them from src/main.rs"
+        .into()
 }
 
-/// The public functions and structs of a library, as far as a test can reach them.
+/// The lines of the test file that do not compile, and what the compiler says.
+fn compile_errors(folder: &Path) -> Vec<(usize, String)> {
+    let out = Command::new("cargo")
+        .args([
+            "check",
+            "-q",
+            "--message-format=short",
+            "--test",
+            "original_behaviour",
+        ])
+        .current_dir(folder)
+        .stdin(Stdio::null())
+        .output();
+    let text = out.map(|out| String::from_utf8_lossy(&out.stderr).into_owned());
+    text.unwrap_or_default()
+        .lines()
+        .filter_map(error_line)
+        .collect()
+}
+
+/// `tests/original_behaviour.rs:12:5: error[E0308]: mismatched types: expected ...`
+fn error_line(line: &str) -> Option<(usize, String)> {
+    let (_, rest) = line.split_once("original_behaviour.rs:")?;
+    let (at, message) = rest.split_once(": error")?;
+    let message = message.split_once(": ")?.1.trim();
+    Some((at.split(':').next()?.parse().ok()?, message.to_string()))
+}
+
+/// The tests of one function, and why some of its calls have none.
 #[derive(Default)]
-struct Source {
-    functions: BTreeMap<String, Function>,
-    structs: BTreeMap<String, Struct>,
+struct Group {
+    lines: Vec<String>,
+    left_out: BTreeMap<String, usize>,
+    prints: bool,
 }
 
-impl Source {
-    fn read(lib: &Path) -> Source {
-        let mut source = Source::default();
-        let text = std::fs::read_to_string(lib).unwrap_or_default();
-        source.add(&text, "");
-        for module in outside(&text).split("pub mod ").skip(1) {
-            let name: String = module.chars().take_while(|c| is_word(*c)).collect();
-            for file in [format!("{name}.rs"), format!("{name}/mod.rs")] {
-                if let Ok(text) = std::fs::read_to_string(lib.with_file_name(file)) {
-                    source.add(&text, &format!("{name}::"));
-                }
-            }
-        }
-        source
-    }
+/// The test file before it is written.
+struct Draft<'a> {
+    source: &'a Source,
+    krate: &'a str,
+    groups: BTreeMap<&'a str, Group>,
+    /// Fields of an answer that the port does not have.
+    lost: BTreeSet<String>,
+}
 
-    fn add(&mut self, text: &str, module: &str) {
-        for part in outside(text).split("pub fn ").skip(1) {
-            if let Some((name, function)) = signature(part, module) {
-                self.functions.entry(name).or_insert(function);
-            }
-        }
-        let code = code(text);
-        let mut before = "";
-        for (i, part) in code.split("pub struct ").enumerate() {
-            if i > 0 {
-                let attributes = before.rsplit(['}', ';']).next().unwrap_or("");
-                let has = |name| attributes.contains(name);
-                let comparable = has("Debug") && has("PartialEq");
-                if let Some((name, fields)) = fields(part) {
-                    let known = Struct { fields, comparable };
-                    self.structs.entry(name).or_insert(known);
-                }
-            }
-            before = part;
-        }
-    }
-
-    /// The text of the test file, the number of calls, and the functions without one.
-    fn tests(&self, krate: &str, cases: &[Case]) -> Option<(String, usize, Vec<String>)> {
-        let mut calls: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+impl<'a> Draft<'a> {
+    fn new(source: &'a Source, krate: &'a str, cases: &'a [Case]) -> Draft<'a> {
+        let mut groups: BTreeMap<&str, Group> = BTreeMap::new();
+        let changes = |name: &str| {
+            let mut same = cases.iter().filter(|c| c.name == name);
+            same.any(|c| matches!(c.answer, Answer::Changes))
+        };
+        let changing: BTreeSet<&str> = cases
+            .iter()
+            .map(|c| &*c.name)
+            .filter(|n| changes(n))
+            .collect();
+        let values = Values {
+            source,
+            lost: BTreeSet::new().into(),
+        };
         for case in cases {
-            let lines = calls.entry(&case.name).or_default();
-            let line = self.functions.get(&case.name);
-            if let Some(line) = line.and_then(|function| self.call(case, function)) {
-                if !lines.contains(&line) && lines.len() < MOST_CALLS && line.len() < LONGEST_CALL {
-                    lines.push(line);
-                }
+            let group = groups.entry(&case.name).or_default();
+            group.prints |= case.prints;
+            if changing.contains(&*case.name) {
+                group.skip("it answers differently when it is called again");
+                continue;
+            }
+            match values.call(case) {
+                Ok(line) if line.len() > LONGEST_CALL => group.skip("too long for a test"),
+                Ok(line) if group.lines.contains(&line) || group.lines.len() == MOST_CALLS => {}
+                Ok(line) => group.lines.push(line),
+                Err(why) => group.skip(&why),
             }
         }
-        let missing = calls.iter().filter(|(_, lines)| lines.is_empty());
-        let missing = missing.map(|(name, _)| (*name).to_string()).collect();
-        calls.retain(|_, lines| !lines.is_empty());
-        let count = calls.values().map(Vec::len).sum();
-        if count == 0 {
-            return None;
+        Draft {
+            source,
+            krate,
+            groups,
+            lost: values.lost.into_inner(),
         }
+    }
 
+    fn count(&self) -> usize {
+        self.groups.values().map(|group| group.lines.len()).sum()
+    }
+
+    fn text(&self) -> String {
         let mut text = format!("{FIRST_LINE}\n{HEAD}\n");
-        let mut modules: Vec<&str> = calls.keys().map(|n| &*self.functions[*n].module).collect();
-        modules.push(""); // structs are often in the root
-        modules.sort_unstable();
-        modules.dedup();
-        for module in modules {
-            text += &format!("use {krate}::{module}*;\n");
-        }
-        text += HELPERS;
-        for (name, lines) in calls {
+        let mut code = String::new();
+        for (name, group) in self
+            .groups
+            .iter()
+            .filter(|(_, group)| !group.lines.is_empty())
+        {
+            let known = self.source.function(name);
             text += &format!(
+                "use {}::{};\n",
+                self.krate,
+                known.map_or(*name, |f| &f.path)
+            );
+            code += &format!(
                 "\n#[test]\nfn {name}_like_the_original() {{\n    let mut wrong = Vec::new();\n{}    assert!(wrong.is_empty(), \"{{}} of {} calls differ\\n{{}}\", wrong.len(), wrong.join(\"\\n\"));\n}}\n",
-                lines.concat(),
-                lines.len()
+                group.lines.concat(),
+                group.lines.len()
             );
         }
-        Some((text, count, missing))
+        for (name, ty) in &self.source.types {
+            if !matches!(ty.kind, Kind::Alias(_)) && has_word(&code, name) {
+                text += &format!("use {}::{};\n", self.krate, ty.path);
+            }
+        }
+        text + HELPERS + &code
     }
 
-    /// `same!(wrong, half(3), 1);`
-    fn call(&self, case: &Case, function: &Function) -> Option<String> {
-        if case.args.len() != function.params.len() {
-            return None;
+    /// Takes the calls out that are in these lines. False if there is none in them.
+    fn leave_out(&mut self, errors: &[(usize, String)]) -> bool {
+        let before = self.count();
+        let text = self.text();
+        let lines: Vec<&str> = text.lines().collect();
+        for (number, message) in errors {
+            let line = lines.get(number - 1).unwrap_or(&"");
+            let used = line
+                .strip_prefix("use ")
+                .map(|path| path.trim_end_matches(';'));
+            let used = used.and_then(|path| path.rsplit("::").next());
+            for (name, group) in &mut self.groups {
+                let function = self.source.function(name).map(|f| f.path.as_str());
+                let function = function.and_then(|path| path.rsplit("::").next());
+                let wrong = |call: &str| {
+                    call.trim_end() == *line
+                        || used.is_some_and(|used| function == Some(used) || has_word(call, used))
+                };
+                let (out, kept) = std::mem::take(&mut group.lines)
+                    .into_iter()
+                    .partition(|call| wrong(call));
+                group.lines = kept;
+                for _ in 0..Vec::len(&out) {
+                    group.skip(&format!("the test would not compile ({message})"));
+                }
+            }
         }
-        let args = case.args.iter().zip(&function.params);
-        let args: Option<Vec<String>> = args.map(|(arg, ty)| self.literal(arg, ty)).collect();
-        let call = format!("{}({})", case.name, args?.join(", "));
-        let returns = function.returns.as_str();
-        let fallible = inside(returns, "Result").map(|both| split(both)[0].clone());
-        let (call, wanted, ty) = match (&case.answer, fallible) {
-            (Err(_), Some(_)) => (format!("{call}.is_err()"), "true".into(), "bool".into()),
-            // Without a Result, the port has to do something else here anyway.
-            (Err(_), None) => return None,
-            (Ok(answer), Some(ty)) if ty == "()" => {
-                let _: &Json = answer;
-                (format!("{call}.is_ok()"), "true".into(), ty)
-            }
-            (Ok(answer), Some(ty)) => {
-                let wanted = format!("Some({})", self.literal(answer, &ty)?);
-                (format!("{call}.ok()"), wanted, ty)
-            }
-            (Ok(answer), None) => {
-                let wanted = self.literal(answer, returns)?;
-                (call, wanted, returns.to_string())
-            }
-        };
-        let hidden = |(name, known): (&String, &Struct)| has_word(&ty, name) && !known.comparable;
-        if self.structs.iter().any(hidden) {
-            return None;
-        }
-        let compare = if ty == returns && matches!(returns, "f64" | "f32") {
-            "near"
-        } else {
-            "same"
-        };
-        Some(format!("    {compare}!(wrong, {call}, {wanted});\n"))
+        self.count() < before
     }
 
-    /// Writes a value the way Rust wants it for this type.
-    fn literal(&self, value: &Json, ty: &str) -> Option<String> {
-        let ty = ty.trim();
-        if let Some(rest) = ty.strip_prefix('&') {
-            let rest = match rest.strip_prefix('\'') {
-                Some(named) => named.split_once(' ')?.1,
-                None => rest,
-            };
-            return match (value, rest.trim()) {
-                (_, rest) if rest.starts_with("mut ") => None,
-                (Json::Str(text), "str") => Some(format!("{text:?}")),
-                (_, "str") => None,
-                (_, rest) => Some(format!("&{}", self.literal(value, rest)?)),
-            };
-        }
-        if !matches!(value.get("$"), Json::Null) {
-            return None; // the recorder could not write it down
-        }
-        if let Some(inner) = inside(ty, "Option") {
-            return match value {
-                Json::Null => Some("None".into()),
-                _ => Some(format!("Some({})", self.literal(value, inner)?)),
-            };
-        }
-        if let Some(inner) = inside(ty, "Vec") {
-            return Some(format!("vec![{}]", self.literals(value, inner)?));
-        }
-        if let Some(inner) = ty.strip_prefix('[').and_then(|t| t.strip_suffix(']')) {
-            let (inner, size) = inner.split_once(';').unwrap_or((inner, ""));
-            let fits = size.is_empty() || size.trim().parse() == Ok(value.list().len());
-            return fits.then_some(format!("[{}]", self.literals(value, inner)?));
-        }
-        if let Some(inner) = ty.strip_prefix('(').and_then(|t| t.strip_suffix(')')) {
-            let (types, values) = (split(inner), value.list());
-            if types.len() != values.len() || types.len() < 2 {
-                return None;
-            }
-            let parts = values.iter().zip(&types);
-            let parts: Option<Vec<String>> = parts.map(|(v, t)| self.literal(v, t)).collect();
-            return Some(format!("({})", parts?.join(", ")));
-        }
-        for map in ["HashMap", "BTreeMap"] {
-            if let (Some(inner), Json::Obj(entries)) = (inside(ty, map), value) {
-                let types = split(inner);
-                let entries = entries.iter().map(|(key, value)| {
-                    let key = self.literal(&Json::Str(key.clone()), types.first()?)?;
-                    Some(format!("({key}, {})", self.literal(value, types.get(1)?)?))
-                });
-                let entries: Option<Vec<String>> = entries.collect();
-                let all = entries?.join(", ");
-                return Some(format!(
-                    "[{all}].into_iter().collect::<std::collections::{map}<_, _>>()"
+    /// The user may delete a call that can never happen: it stays out, and comes back as a
+    /// list. What the user has written into the file is put aside.
+    fn keep_edits(&mut self, root: &Path, before: &str, now: &str) -> Result<Edits, String> {
+        let lines = |text: &str| -> BTreeSet<String> {
+            text.lines().map(|line| line.trim().to_string()).collect()
+        };
+        let (old, new) = (lines(before), lines(now));
+        let mut edits = Edits::default();
+        for (name, group) in &mut self.groups {
+            let deleted = |call: &String| old.contains(call.trim()) && !new.contains(call.trim());
+            let (out, kept) = std::mem::take(&mut group.lines)
+                .into_iter()
+                .partition(deleted);
+            group.lines = kept;
+            if !Vec::is_empty(&out) {
+                edits.notes.push(format!(
+                    "{name}: {} that you deleted from {FILE}",
+                    counted(out.len())
                 ));
+                edits.deleted.push(((*name).to_string(), out));
             }
         }
-        if inside(ty, "Cow").is_some() {
-            return Some(format!("{}.into()", self.literal(value, "&str")?));
+        // The number of calls stands in a message, and changes by itself.
+        if new
+            .iter()
+            .any(|line| !old.contains(line) && !line.starts_with("assert!(wrong.is_empty()"))
+        {
+            let aside = "target/rustsure/original_behaviour.yours.rs";
+            std::fs::write(root.join(aside), now).map_err(|e| format!("{aside}: {e}"))?;
+            edits.notes.push(format!(
+                "what you wrote into {FILE} yourself: rustsure writes this file again every time. \
+                 Your text is in {aside}. Put your own tests into another file"
+            ));
         }
-        match (value, ty) {
-            (Json::Bool(yes), "bool") => Some(yes.to_string()),
-            (Json::Str(text), "String") => Some(format!("{text:?}.to_string()")),
-            (Json::Str(text), "char") => {
-                let mut chars = text.chars();
-                let one = chars.next().filter(|_| chars.next().is_none())?;
-                Some(format!("{one:?}"))
-            }
-            (Json::Num(text), _) => number(text, ty),
-            (Json::Obj(_), "f64" | "f32") => Some(format!("{ty}::{}", special(value)?)),
-            (Json::Obj(entries), name) => {
-                let known = self.structs.get(name)?;
-                let fields = known.fields.iter().map(|(field, ty)| {
-                    let entry = entries.iter().find(|(key, _)| snake(key) == *field);
-                    let value = entry.map_or(&Json::Null, |(_, value)| value);
-                    Some(format!("{field}: {}", self.literal(value, ty)?))
-                });
-                let fields: Option<Vec<String>> = fields.collect();
-                Some(format!("{name} {{ {} }}", fields?.join(", ")))
-            }
-            _ => None,
-        }
+        Ok(edits)
     }
 
-    fn literals(&self, value: &Json, ty: &str) -> Option<String> {
-        let Json::Arr(items) = value else { return None };
-        let items: Option<Vec<String>> = items.iter().map(|v| self.literal(v, ty)).collect();
-        Some(items?.join(", "))
+    fn report(&self, file: PathBuf) -> Tests {
+        let (mut missing, mut notes) = (Vec::new(), Vec::new());
+        for (name, group) in &self.groups {
+            let all = group.lines.is_empty();
+            if all {
+                missing.push((*name).to_string());
+            }
+            for (why, count) in &group.left_out {
+                let which = if all && group.left_out.len() == 1 {
+                    String::new()
+                } else {
+                    let total = group.lines.len() + group.left_out.values().sum::<usize>();
+                    format!("{count} of {}, ", counted(total))
+                };
+                notes.push(format!("{name}: {which}{why}"));
+            }
+            if group.prints {
+                notes.push(format!("{name}: what it prints"));
+            }
+            if self.source.twice.contains(*name) {
+                let path = self.source.function(name).map_or("", |f| &f.path);
+                notes.push(format!("{name}: there are two functions of this name in the port, and only `{path}` is compared"));
+            }
+        }
+        notes.extend(self.lost.iter().cloned());
+        Tests {
+            file,
+            calls: self.count(),
+            missing,
+            notes,
+        }
     }
+}
+
+/// What the user has changed in the file.
+#[derive(Default)]
+struct Edits {
+    deleted: Vec<(String, Vec<String>)>,
+    notes: Vec<String>,
+}
+
+impl Group {
+    fn skip(&mut self, why: &str) {
+        *self.left_out.entry(why.into()).or_default() += 1;
+    }
+}
+
+fn counted(calls: usize) -> String {
+    format!("{calls} call{}", if calls == 1 { "" } else { "s" })
 }
 
 const HEAD: &str =
     "//! If a test fails, change the port, not the test. Only a call that can never happen may be
 //! deleted. `rustsure original` and `rustsure drive` write this file.
-#![allow(clippy::all, unused)] // rustsure: ok this file is generated
+#![cfg_attr(rustfmt, rustfmt_skip)]
+#![allow(warnings, clippy::all, clippy::pedantic, clippy::nursery, clippy::restriction)] // rustsure: ok this file is generated
 ";
 
-const HELPERS: &str = r#"
+const HELPERS: &str = r##"
 /// Compares one call with the answer of the original, and goes on in any case.
-fn compare<T: std::fmt::Debug>(
+fn rustsure_compare<T: std::fmt::Debug + PartialEq>(
     wrong: &mut Vec<String>,
     call: &str,
     port: impl FnOnce() -> T,
     original: T,
-    alike: impl Fn(&T, &T) -> bool,
+    tolerance: f64,
 ) {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(port)) {
-        Ok(port) if alike(&port, &original) || format!("{port:?}") == format!("{original:?}") => {}
+        Ok(port) if port == original || rustsure_near(&port, &original, tolerance) => {}
         Ok(port) => wrong.push(format!("{call} gives {port:?}, the original gives {original:?}")),
         Err(_) => wrong.push(format!("{call} panics, the original gives {original:?}")),
     }
 }
 
+/// Are the texts equal, and the decimal numbers in them almost equal?
+fn rustsure_near<T: std::fmt::Debug>(port: &T, original: &T, tolerance: f64) -> bool {
+    let (port, original) = (format!("{port:?}"), format!("{original:?}"));
+    let ((text, numbers), (same_text, same_numbers)) = (rustsure_decimals(&port), rustsure_decimals(&original));
+    let mut pairs = numbers.iter().zip(&same_numbers);
+    text == same_text && pairs.all(|(a, b)| (a - b).abs() <= b.abs() * tolerance)
+}
+
+/// Takes the decimal numbers out of a text, but not those in quotes.
+fn rustsure_decimals(text: &str) -> (String, Vec<f64>) {
+    let (mut rest, mut found, mut quoted) = (String::new(), Vec::new(), false);
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        quoted ^= c == '"';
+        if quoted || !(c == '-' || c.is_ascii_digit()) {
+            rest.push(c);
+            if quoted && c == '\\' {
+                rest.extend(chars.next());
+            }
+            continue;
+        }
+        let mut number = String::from(c);
+        while let Some(c) = chars.next_if(|c| c.is_ascii_digit() || ".e-".contains(*c)) {
+            number.push(c);
+        }
+        match number.parse() {
+            Ok(decimal) if number.contains(['.', 'e']) => {
+                rest.push('#');
+                found.push(decimal);
+            }
+            _ => rest += &number,
+        }
+    }
+    (rest, found)
+}
+
 macro_rules! same {
     ($wrong:ident, $call:expr, $original:expr) => {
-        compare(&mut $wrong, stringify!($call), || $call, $original, |a, b| a == b)
+        rustsure_compare(&mut $wrong, stringify!($call), || $call, $original, 0.0)
     };
 }
 
 /// For floats. The last digit may differ, because the order of a sum may.
 macro_rules! near {
     ($wrong:ident, $call:expr, $original:expr) => {
-        compare(&mut $wrong, stringify!($call), || $call, $original, |a, b| {
-            a == b || (a - b).abs() <= b.abs() * 1e-12
-        })
+        rustsure_compare(&mut $wrong, stringify!($call), || $call, $original, 1e-12)
     };
 }
-"#;
 
-/// `NaN`, `inf` and `-inf` are no JSON, so they come as `{"$float": "nan"}`.
-fn special(value: &Json) -> Option<&'static str> {
-    match value.get("$float").str().to_lowercase().as_str() {
-        "nan" => Some("NAN"),
-        "inf" | "infinity" => Some("INFINITY"),
-        "-inf" | "-infinity" => Some("NEG_INFINITY"),
-        _ => None,
-    }
+/// The same for `f32`, which has only 7 digits.
+macro_rules! near32 {
+    ($wrong:ident, $call:expr, $original:expr) => {
+        rustsure_compare(&mut $wrong, stringify!($call), || $call, $original, 1e-6)
+    };
 }
 
-fn number(text: &str, ty: &str) -> Option<String> {
-    macro_rules! whole {
-        ($($name:ident)*) => {
-            match ty {
-                $(stringify!($name) => {
-                    // Python says 3.0 where Rust says 3.
-                    let whole = text.strip_suffix(".0").unwrap_or(text);
-                    whole.parse::<$name>().ok().map(|n| n.to_string())
-                })*
-                "f64" => text.parse::<f64>().ok().map(|n| format!("{n:?}")),
-                "f32" => text.parse::<f32>().ok().map(|n| format!("{n:?}")),
-                _ => None,
-            }
-        };
-    }
-    whole!(i8 i16 i32 i64 i128 isize u8 u16 u32 u64 u128 usize)
-}
-
-/// Rust code without comments and texts.
-fn code(text: &str) -> String {
-    let lines = lex::scan(text);
-    lines.iter().map(|line| line.code.clone() + "\n").collect()
-}
-
-/// Only what is not inside braces, so no methods, no bodies and no inner modules.
-fn outside(text: &str) -> String {
-    let mut depth = 0_usize;
-    let mut out = String::new();
-    for c in code(text).chars() {
-        depth -= usize::from(c == '}' && depth > 0);
-        if depth == 0 {
-            out.push(c);
+/// For calls that end with an error in the original.
+macro_rules! fails {
+    ($wrong:ident, $call:expr, $error:expr) => {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| $call.is_err())) {
+            Ok(true) => {}
+            Ok(false) => $wrong.push(format!("{} gives no error, the original ends with {}", stringify!($call), $error)),
+            Err(_) => $wrong.push(format!("{} panics, the original ends with {}", stringify!($call), $error)),
         }
-        depth += usize::from(c == '{');
-    }
-    out
-}
-
-/// Reads `name(a: i64, b: &str) -> bool {}`. None for generic functions.
-fn signature(text: &str, module: &str) -> Option<(String, Function)> {
-    let (name, rest) = text.split_once('(')?;
-    let name = match name.split_once('<') {
-        // Names of lifetimes do not matter here, types do.
-        Some((name, generics)) if generics.split(',').all(|g| g.trim().starts_with('\'')) => name,
-        Some(_) => return None,
-        None => name,
     };
-    let mut depth = 1;
-    let end = rest.find(|c| {
-        depth += i32::from(c == '(') - i32::from(c == ')');
-        depth == 0
-    })?;
-    let params = split(&rest[..end]).into_iter();
-    let params: Option<Vec<String>> = params
-        .map(|param| Some(tidy(param.split_once(':')?.1)))
-        .collect();
-    let returns = rest[end + 1..].split(['{', ';']).next()?;
-    let returns = returns.split(" where").next()?.trim();
-    let function = Function {
-        module: module.into(),
-        params: params?,
-        returns: tidy(returns.strip_prefix("->").unwrap_or("()")),
-    };
-    Some((name.trim().to_string(), function))
 }
+"##;
 
-/// Reads `Name { pub a: i64, }`. None if a field is private.
-fn fields(text: &str) -> Option<(String, Vec<(String, String)>)> {
-    let (name, rest) = text.split_once('{')?;
-    let name = name.trim();
-    if !name.chars().all(is_word) {
-        return None;
-    }
-    let fields = split(rest.split_once('}')?.0).into_iter().map(|field| {
-        let (_, field) = field.rsplit_once("pub ")?;
-        let (name, ty) = field.split_once(':')?;
-        Some((name.trim().to_string(), tidy(ty)))
-    });
-    Some((name.to_string(), fields.collect::<Option<_>>()?))
-}
-
-/// Splits at the commas that are not inside of brackets.
-fn split(text: &str) -> Vec<String> {
-    let (mut parts, mut depth) = (vec![String::new()], 0);
-    for c in text.chars() {
-        depth += i32::from("<([".contains(c)) - i32::from(">)]".contains(c));
-        match parts.last_mut() {
-            Some(last) if c != ',' || depth > 0 => last.push(c),
-            _ => parts.push(String::new()),
-        }
-    }
-    let parts = parts.into_iter().map(|part| part.trim().to_string());
-    parts.filter(|part| !part.is_empty()).collect()
-}
-
-/// `Option<T>` and `std::option::Option<T>` give `T`.
-fn inside<'a>(ty: &'a str, name: &str) -> Option<&'a str> {
-    let (outer, inner) = ty.split_once('<')?;
-    let outer = outer.rsplit("::").next()?.trim();
-    (outer == name).then_some(inner.trim().strip_suffix('>')?)
-}
-
-fn tidy(ty: &str) -> String {
-    ty.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn has_word(text: &str, word: &str) -> bool {
-    text.split(|c| !is_word(c)).any(|part| part == word)
-}
-
-fn is_word(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
-}
-
-/// `totalPrice` is `total_price` in Rust.
+/// `totalPrice` is `total_price` in Rust, and `parseHTMLPage` is `parse_html_page`.
 pub fn snake(name: &str) -> String {
+    let chars: Vec<char> = name.chars().collect();
     let mut out = String::new();
-    let mut small = false;
-    for c in name.chars() {
-        if c.is_uppercase() && small {
+    for (i, c) in chars.iter().enumerate() {
+        let small = |c: Option<&char>| c.is_some_and(|c| c.is_lowercase() || c.is_ascii_digit());
+        let last = i.checked_sub(1).and_then(|i| chars.get(i));
+        let starts = small(last)
+            || last.is_some_and(|c| c.is_uppercase())
+                && chars.get(i + 1).is_some_and(|c| c.is_lowercase());
+        if c.is_uppercase() && starts {
             out.push('_');
         }
-        small = c.is_lowercase() || c.is_ascii_digit();
         out.extend(c.to_lowercase());
     }
     out
@@ -513,35 +531,38 @@ mod tests {
         pub fn first(items: Vec<Item>) -> Option<Item> { None }
         pub fn half(x: f64) -> f64 { x / 2.0 }
         pub fn any<T: Clone>(x: T) -> T { x }
+        pub fn count(words: &[&str]) -> HashMap<String, usize> { HashMap::new() }
+        pub fn order(words: &[&str]) -> Vec<(String, usize)> { vec![] }
+        pub fn by_id(all: BTreeMap<u32, bool>) -> HashSet<char> { HashSet::new() }
+        pub fn tone(tone: Tone, text: impl AsRef<str>) -> Label { Tone::Warm }
+        pub fn evens(n: i64) -> impl Iterator<Item = i64> { (0..n) }
+        pub fn pad(n: i64, width: usize, fill: Option<char>) -> [u8; 2] { [1, 2] }
+        pub fn secret(x: i64) -> Secret { Secret { inner: x } }
+        pub fn done(x: i64) {}
+        pub type Label = String;
         #[derive(Debug, Clone, PartialEq)]
         pub struct Item { pub unit_price: f64, pub note: Option<String> }
+        #[derive(Debug, PartialEq)]
+        pub enum Tone { Warm, IceCold }
         pub struct Secret { inner: i64 }
         impl Item { pub fn method(&self, x: i64) -> i64 { x } }
         mod tests { pub fn hidden(x: i64) -> i64 { x } }
     "#;
 
-    fn call(line: &str) -> Option<String> {
-        let mut source = Source::default();
-        source.add(LIB, "");
-        let case = read(line).remove(0);
-        let call = source.call(&case, source.functions.get(&case.name)?)?;
-        Some(call.trim().to_string())
-    }
-
-    #[test]
-    fn reads_only_functions_that_a_test_can_call() {
-        let mut source = Source::default();
-        source.add(LIB, "");
-        let names: Vec<&str> = source.functions.keys().map(String::as_str).collect();
-        assert_eq!(names, ["first", "half", "names", "split", "total"]);
-        assert_eq!(source.functions["total"].params, ["&[Item]"]);
-        assert_eq!(source.functions["total"].returns, "Result<f64, String>");
-        assert_eq!(source.structs.len(), 1);
+    fn call(line: &str) -> Result<String, String> {
+        let source = Source::of(LIB, Path::new(""));
+        let lost = BTreeSet::new().into();
+        let values = Values {
+            source: &source,
+            lost,
+        };
+        let call = values.call(&read(line).remove(0))?;
+        Ok(call.trim().to_string())
     }
 
     #[test]
     fn writes_values_the_way_the_signature_wants_them() {
-        let same = |line: &str, wanted: &str| assert_eq!(call(line).as_deref(), Some(wanted));
+        let same = |line: &str, wanted: &str| assert_eq!(call(line).as_deref(), Ok(wanted));
         same(
             r#"{"name":"split","args":[-7,2],"answer":[-4,1]}"#,
             "same!(wrong, split(-7, 2), (-4, 1));",
@@ -551,42 +572,161 @@ mod tests {
             r#"same!(wrong, names(&[("é\"", None), ("b", Some(2.0))], 1), vec!["é\"".to_string()]);"#,
         );
         same(
-            r#"{"name":"half","args":[{"$float":"NaN"}],"answer":{"$float":"NaN"}}"#,
-            "near!(wrong, half(f64::NAN), f64::NAN);",
+            r#"{"name":"half","args":[{"$float":"NaN"}],"answer":{"$float":"-0"}}"#,
+            "near!(wrong, half(f64::NAN), -0.0);",
         );
         same(
-            r#"{"name":"total","args":[[{"unitPrice":2}]],"answer":2.5}"#,
-            "same!(wrong, total(&[Item { unit_price: 2.0, note: None }]).ok(), Some(2.5));",
+            r#"{"name":"total","args":[[{"$map":[["unitPrice",2]]}]],"answer":2.5}"#,
+            "near!(wrong, total(&[Item { unit_price: 2.0, note: None }]).ok(), Some(2.5));",
         );
         same(
-            r#"{"name":"total","args":[[]],"error":"empty"}"#,
-            "same!(wrong, total(&[]).is_err(), true);",
+            r#"{"name":"total","args":[[]],"error":"ValueError: \"empty\""}"#,
+            r#"fails!(wrong, total(&[]), "ValueError: \"empty\"");"#,
         );
         same(
             r#"{"name":"first","args":[[]],"answer":null}"#,
-            "same!(wrong, first(vec![]), None);",
+            "near!(wrong, first(vec![]), None);",
         );
     }
 
     #[test]
-    fn leaves_out_what_does_not_fit() {
-        for line in [
-            r#"{"name":"names","args":[[],-1],"answer":[]}"#, // -1 is no usize
-            r#"{"name":"split","args":[7,0],"error":"division by zero"}"#, // no Result
-            r#"{"name":"split","args":[99999999999999999999,1],"answer":[1,1]}"#,
-            r#"{"name":"split","args":[1.5,1],"answer":[1,1]}"#,
-            r#"{"name":"split","args":[1],"answer":[1,1]}"#,
-            r#"{"name":"half","args":[{"$":"<object>"}],"answer":1}"#,
-            r#"{"name":"missing","args":[],"answer":1}"#,
+    fn writes_what_json_does_not_have() {
+        let same = |line: &str, wanted: &str| assert_eq!(call(line).as_deref(), Ok(wanted));
+        same(
+            r#"{"name":"count","args":[["a"]],"answer":{"$map":[["a",1]]}}"#,
+            "same!(wrong, count(&[\"a\"]), vec![(\"a\".to_string(), 1)].into_iter().collect::<std::collections::HashMap<_, _>>());",
+        );
+        // A list of pairs keeps the order of a dict.
+        same(
+            r#"{"name":"order","args":[[]],"answer":{"$map":[["b",1],["a",2]]}}"#,
+            r#"same!(wrong, order(&[]), vec![("b".to_string(), 1), ("a".to_string(), 2)]);"#,
+        );
+        // The keys of an object are text in JavaScript, also if they are numbers.
+        same(
+            r#"{"name":"byId","args":[{"$map":[["7",true]]}],"answer":{"$set":["x"]}}"#,
+            "same!(wrong, by_id(vec![(7, true)].into_iter().collect::<std::collections::BTreeMap<_, _>>()), \
+             vec!['x'].into_iter().collect::<std::collections::HashSet<_>>());",
+        );
+        same(
+            r#"{"name":"tone","args":["ice-cold","a"],"answer":{"$enum":"WARM","value":"warm"}}"#,
+            r#"same!(wrong, tone(Tone::IceCold, "a"), "warm".to_string());"#,
+        );
+        same(
+            r#"{"name":"evens","args":[{"$int":"3"}],"answer":[0,2]}"#,
+            "same!(wrong, evens(3).collect::<Vec<_>>(), vec![0, 2]);",
+        );
+    }
+
+    #[test]
+    fn missing_arguments_get_their_default() {
+        let python = r#"{"name":"pad","args":[4],"all":[4,8,"0"],"answer":[1,2]}"#;
+        let wanted = "same!(wrong, pad(4, 8, Some('0')), [1, 2]);";
+        assert_eq!(call(python).as_deref(), Ok(wanted));
+        let script = r#"{"name":"pad","args":[4,8],"answer":[1,2]}"#;
+        assert_eq!(
+            call(script).as_deref(),
+            Ok("same!(wrong, pad(4, 8, None), [1, 2]);")
+        );
+    }
+
+    #[test]
+    fn says_why_a_call_is_left_out() {
+        for (line, why) in [
+            (
+                r#"{"name":"names","args":[[],-1],"answer":[]}"#,
+                "does not fit into `usize`",
+            ),
+            (
+                r#"{"name":"split","args":[7,0],"error":"division by zero"}"#,
+                "no `Result`",
+            ),
+            (
+                r#"{"name":"split","args":[99999999999999999999,1],"answer":[1,1]}"#,
+                "into `i64`",
+            ),
+            (
+                r#"{"name":"split","args":[1.5,1],"answer":[1,1]}"#,
+                "into `i64`",
+            ),
+            (
+                r#"{"name":"split","args":[1],"answer":[1,1]}"#,
+                "takes 2 arguments, and this call has 1",
+            ),
+            (
+                r#"{"name":"half","args":[{"$":"a value of type `Decimal`"}],"answer":1}"#,
+                "`Decimal`",
+            ),
+            (
+                r#"{"name":"half","args":[1],"nothing":"it did not end within 2 s"}"#,
+                "did not end",
+            ),
+            (r#"{"name":"any","args":[1],"answer":1}"#, "generic"),
+            (
+                r#"{"name":"secret","args":[1],"answer":{"$map":[["inner",1]]}}"#,
+                "`Secret`",
+            ),
+            (
+                r#"{"name":"done","args":[1],"answer":null}"#,
+                "returns nothing",
+            ),
+            (r#"{"name":"hidden","args":[1],"answer":1}"#, NO_FUNCTION),
         ] {
-            assert_eq!(call(line), None, "{line}");
+            assert!(call(line).is_err_and(|e| e.contains(why)), "{line}");
         }
+    }
+
+    #[test]
+    fn the_report_names_what_is_not_compared() {
+        let source = Source::of(LIB, Path::new(""));
+        let cases = read(
+            r#"{"name":"half","args":[1],"answer":0.5}
+               {"name":"half","args":["x"],"answer":0.5}
+               {"name":"split","args":[1,2],"answer":[1,1],"prints":true}
+               {"name":"split","changes":"split(1, 2)"}
+               {"name":"first","args":[[]],"answer":{"$map":[["unitPrice",1],["tax",2]]}}"#,
+        );
+        let tests = Draft::new(&source, "demo", &cases).report(PathBuf::new());
+        assert_eq!((tests.calls, tests.missing), (2, vec!["split".to_string()]));
+        let wanted = [
+            "half: 1 of 2 calls, a value does not fit into `f64`",
+            "split: it answers differently when it is called again",
+            "split: what it prints",
+            "first: `tax` in the answer, because the type `Item` has no such field",
+        ];
+        assert_eq!(tests.notes, wanted);
+    }
+
+    #[test]
+    fn a_line_that_does_not_compile_is_taken_out_alone() {
+        let source = Source::of(LIB, Path::new(""));
+        let cases = read(
+            r#"{"name":"half","args":[1],"answer":0.5}
+               {"name":"half","args":[3],"answer":1.5}
+               {"name":"split","args":[1,2],"answer":[1,1]}"#,
+        );
+        let mut draft = Draft::new(&source, "demo", &cases);
+        let text = draft.text();
+        let line = |part: &str| 1 + text.lines().position(|l| l.contains(part)).unwrap();
+        let output = format!(
+            "tests\\original_behaviour.rs:{}:9: error[E0308]: mismatched types\n",
+            line("half(3")
+        );
+        let errors: Vec<_> = output.lines().filter_map(error_line).collect();
+        assert!(draft.leave_out(&errors) && draft.count() == 2);
+        assert!(draft.leave_out(&[(line("use demo::split"), "unresolved import".into())]));
+        assert!(draft.count() == 1 && !draft.leave_out(&[(1, "in a comment".into())]));
+        let notes = draft.report(PathBuf::new()).notes;
+        assert_eq!(
+            notes[0],
+            "half: 1 of 2 calls, the test would not compile (mismatched types)"
+        );
     }
 
     #[test]
     fn names_change_like_in_rust() {
         assert_eq!(snake("totalPrice"), "total_price");
         assert_eq!(snake("parseHTML5Page"), "parse_html5_page");
+        assert_eq!(snake("toHTMLText"), "to_html_text");
         assert_eq!(snake("already_good"), "already_good");
     }
 }

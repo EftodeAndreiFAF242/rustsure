@@ -76,7 +76,7 @@ def run(name, original, calls, traps, command, keep=True):
     assert len(records) == done.stdout.count(" => "), "every line has to be there for the test writer too"
     missing = [trap for trap in traps if trap not in done.stdout]
     assert not missing, f"{name}: not found: {missing}\n{done.stdout}"
-    assert done.stdout.count("wiped") == 1, f"{name}: once() has to call exactly once"
+    assert (done.stdout + done.stderr).count("wiped") == 1, f"{name}: once() has to call exactly once"
     print(f"ok  original{name}{'' if keep else ' without its first line'}: {len(traps)} traps found, {done.stdout.count(' => ')} calls")
 
 
