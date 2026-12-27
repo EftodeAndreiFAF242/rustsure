@@ -186,8 +186,9 @@ pub fn run(root: &Path, krate: &str, pattern: Option<&str>) -> Result<(), String
         .collect();
     let mut query = (!asked.is_empty()).then(|| Query::read(&asked.join("::")));
     if let Some(query) = &mut query {
-        // `api tokio tokio::spawn`
-        if query.above.first().is_some_and(|first| same(first, krate)) {
+        // `api tokio tokio::spawn`, but in `api url Url::join` it is the type.
+        let is_crate = |first: &String| same(first, krate) && *first == first.to_lowercase();
+        if query.above.first().is_some_and(is_crate) {
             query.above.remove(0);
         }
     }
