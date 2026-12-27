@@ -126,6 +126,15 @@ fn no_history(root: &Path) -> Result<Option<&'static str>, String> {
     Ok(empty.then_some("no commits yet"))
 }
 
+/// `HEAD~20` in a young project means all of its work. Gives the number of commits that
+/// `~` can count here: it follows the first parent of each.
+fn goes_past_the_first(root: &Path, wanted: &str) -> Option<u64> {
+    let steps: u64 = wanted.strip_prefix("HEAD~")?.parse().ok()?;
+    let count = git(root, &["rev-list", "--first-parent", "--count", "HEAD"])?;
+    let count = count.trim().parse().ok()?;
+    (0 < count && count <= steps).then_some(count)
+}
+
 /// The name of the commit to compare with, and the place where this work left it.
 pub fn start(root: &Path, base: Option<&str>) -> Result<(String, String), String> {
     let wanted = base.unwrap_or("HEAD");
@@ -148,6 +157,13 @@ pub fn start(root: &Path, base: Option<&str>) -> Result<(String, String), String
         if commit.is_none() && wanted != "HEAD" && !wanted.contains(['~', '^', '@', ':']) {
             name = format!("origin/{wanted}");
             commit = find(&name);
+        }
+        if commit.is_none() && !is_shallow() {
+            if let Some(count) = goes_past_the_first(root, wanted) {
+                let are = if count == 1 { "is" } else { "are" };
+                name = format!("the first commit (there {are} only {count})");
+                commit = find(&format!("HEAD~{}", count - 1));
+            }
         }
     }
     let Some(commit) = commit else {
