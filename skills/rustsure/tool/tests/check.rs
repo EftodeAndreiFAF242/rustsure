@@ -23,6 +23,10 @@ mod tests {
 }
 ";
 
+/// For tests that are about `--timeout`. The clock starts before the test program does,
+/// and a slow computer needs seconds to start a new one.
+const TIMEOUT: &str = "10";
+
 /// A shortcut for the audit.
 const UNWRAP: &str = "\npub fn first(v: &[u32]) -> u32 {\n    *v.first().unwrap()\n}\n";
 /// A warning for the lint stage.
@@ -88,6 +92,15 @@ impl Project {
 
     fn run(&self, args: &[&str]) -> (i32, String) {
         read(self.command(args).output().unwrap())
+    }
+
+    /// Does not wait for a process that is left behind. On Windows that one would hold
+    /// a pipe of this test open.
+    fn run_into_file(&self, mut command: Command) -> (i32, String) {
+        let report = std::fs::File::create(self.0.join("report")).unwrap();
+        command.stdout(report.try_clone().unwrap()).stderr(report);
+        let status = command.status().unwrap();
+        (status.code().unwrap(), self.read("report"))
     }
 }
 
@@ -323,12 +336,19 @@ fn starts_a_server() {
 #[test]
 #[ignore = \"not a test: the server\"]
 fn server() {
-    std::thread::sleep(std::time::Duration::from_secs(12));
+    for _ in 0..300 {
+        if std::path::Path::new(\"stop\").exists() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
 }
 ";
     p.write("tests/server.rs", server);
+    let result = p.run_into_file(p.command(&["check", "--timeout", TIMEOUT]));
+    p.write("stop", "");
     let passed = ["2 passed, 1 ignored", "verdict: PASS"];
-    expect(p.run(&["check", "--timeout", "5"]), 0, &passed);
+    expect(result, 0, &passed);
 }
 
 #[test]
@@ -384,12 +404,12 @@ fn a_test_program_without_a_count_is_a_test() {
     let p = Project::new("harness");
     p.write("src/lib.rs", LIB.split("\n#[cfg(test)]").next().unwrap());
     p.add("Cargo.toml", "[[test]]\nname = \"own\"\nharness = false\n");
-    // Dots for longer than the time limit, and never the end of a line.
+    // Dots for longer than `TIMEOUT`, and never the end of a line.
     let own = "\
 use std::io::Write;
 
 fn main() {
-    for _ in 0..12 {
+    for _ in 0..22 {
         print!(\".\");
         std::io::stdout().flush().expect(\"a terminal\");
         std::thread::sleep(std::time::Duration::from_millis(500));
@@ -399,9 +419,10 @@ fn main() {
 ";
     p.write("tests/own.rs", own);
     p.commit();
-    let run = || p.run(&["check", "--timeout", "4"]);
+    let run = || p.run(&["check", "--timeout", TIMEOUT]);
     expect(run(), 0, &["1 program without a count", "verdict: PASS"]);
-    p.write("tests/own.rs", &own.replace("Some(2)", "Some(3)"));
+    let wrong = own.replace("Some(2)", "Some(3)").replace("0..22", "0..1");
+    p.write("tests/own.rs", &wrong);
     expect(
         run(),
         1,
@@ -427,18 +448,30 @@ fn stuck() {
 #[test]
 #[ignore = \"not a test: what the other one starts\"]
 fn child() {
-    std::thread::sleep(std::time::Duration::from_secs(12));
-    std::fs::write(\"survived\", \"\").expect(\"a disk\");
+    for n in 0..300 {
+        std::fs::write(\"alive\", n.to_string()).expect(\"a disk\");
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
 }
 ";
     p.write("tests/hangs.rs", hangs);
-    let mut command = p.command(&["check", "--timeout", "4"]);
+    let mut command = p.command(&["check", "--timeout", TIMEOUT]);
     // One at a time, so there is no line about a test that runs for long.
-    let out = command.env("RUST_TEST_THREADS", "1").output().unwrap();
-    let why = ["no output for 4 s", "Still running: stuck", "verdict: FAIL"];
-    expect(read(out), 1, &why);
-    std::thread::sleep(std::time::Duration::from_secs(11));
-    assert!(!p.0.join("survived").exists());
+    command.env("RUST_TEST_THREADS", "1");
+    let result = p.run_into_file(command);
+    let why = [
+        "no output for 10 s",
+        "Still running: stuck",
+        "verdict: FAIL",
+    ];
+    expect(result, 1, &why);
+    // The child counts while it lives. On a busy computer its end can take a moment.
+    let has_stopped = || {
+        let last = p.read("alive");
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        last == p.read("alive")
+    };
+    assert!((0..5).any(|_| has_stopped()), "the child still runs");
 }
 
 #[test]
