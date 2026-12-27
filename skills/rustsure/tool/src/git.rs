@@ -262,12 +262,14 @@ fn patch(root: &Path, start: &str, more: &[&str], paths: &[&str]) -> Result<Stri
     git(root, &args).ok_or_else(|| "git diff failed".into())
 }
 
-/// Hidden folders hold installed skills and editor files, not the project. But the
-/// settings of cargo can switch warnings off, so they count.
+/// The settings of cargo and Clippy can switch warnings off, so they count.
+const HIDDEN_SETTINGS: [&str; 3] = [".cargo/config.toml", ".cargo/config", ".clippy.toml"];
+
+/// Hidden folders hold installed skills and editor files, not the project.
 fn is_hidden(path: &Path) -> bool {
     let hidden = |part: &std::ffi::OsStr| part.to_string_lossy().starts_with('.');
-    let is_cargo = path.ends_with(".cargo/config.toml") || path.ends_with(".cargo/config");
-    path.iter().filter(|part| hidden(part)).count() > usize::from(is_cargo)
+    let is_settings = HIDDEN_SETTINGS.iter().any(|name| path.ends_with(name));
+    path.iter().filter(|part| hidden(part)).count() > usize::from(is_settings)
 }
 
 /// The build folder shows up when .gitignore does not name it. Cargo marks it.
@@ -390,7 +392,7 @@ fn everything(root: &Path, base: &str) -> Diff {
             ..Change::default()
         });
     });
-    let settings = [".cargo/config.toml", ".cargo/config"].map(PathBuf::from);
+    let settings = HIDDEN_SETTINGS.map(PathBuf::from);
     let settings = settings.into_iter().filter(|p| root.join(p).is_file());
     changes.extend(settings.map(|path| Change {
         path,
@@ -464,10 +466,12 @@ mod tests {
     }
 
     #[test]
-    fn only_the_settings_of_cargo_are_seen_in_hidden_folders() {
+    fn of_the_hidden_files_only_settings_are_seen() {
         let hidden = |path: &str| is_hidden(Path::new(path));
         assert!(hidden(".github/a.rs") && hidden("a/.cargo/audit.toml"));
         assert!(!hidden(".cargo/config.toml") && !hidden("a/.cargo/config"));
+        assert!(!hidden(".clippy.toml") && !hidden("a/.clippy.toml"));
+        assert!(hidden(".rustfmt.toml") && hidden(".claude/.clippy.toml"));
         assert!(hidden(".claude/x/.cargo/config.toml") && !hidden("src/a.rs"));
     }
 

@@ -861,7 +861,9 @@ pub fn only_audit(root: &Path, options: &Options) -> Result<ExitCode, String> {
 fn audit_stage(root: &Path, options: &Options, diff: &Diff, marks: &mut Vec<Mark>) -> bool {
     let mut findings = audit::run(root, diff);
     if options.allow_fewer_tests {
-        findings.retain(|f| f.rule != "weaker-tests");
+        // A count of what was removed has no line. A finding with a line is about a test
+        // that is still there and was switched off, and nobody accepted that.
+        findings.retain(|f| f.rule != "weaker-tests" || f.line > 0);
     }
     marks.extend(findings.iter().map(|f| Mark {
         blocks: f.level == Level::Block,
@@ -902,10 +904,25 @@ fn print_audit(findings: &[audit::Finding]) -> bool {
             println!("        {place}  {mark}{}", f.rule);
         }
     }
-    if blocking > 0 {
-        println!("        To keep one on purpose, write `// rustsure: ok <reason>` on that line.");
+    if let Some(comment) = comment_to_keep(findings) {
+        println!("        To keep one on purpose, write {comment} on that line.");
     }
     blocking == 0
+}
+
+/// How to accept a finding. A TOML file has other comments, and a finding without a line
+/// has no place for one.
+fn comment_to_keep(findings: &[audit::Finding]) -> Option<&'static str> {
+    let blocks = findings.iter().filter(|f| f.level == Level::Block);
+    let (rust, toml): (Vec<_>, Vec<_>) = blocks
+        .filter(|f| f.line > 0)
+        .partition(|f| f.path.ends_with(".rs"));
+    match (rust.is_empty(), toml.is_empty()) {
+        (true, true) => None,
+        (false, true) => Some("`// rustsure: ok <reason>`"),
+        (true, false) => Some("`# rustsure: ok <reason>`"),
+        (false, false) => Some("`// rustsure: ok <reason>` (in TOML `# rustsure: ok <reason>`)"),
+    }
 }
 
 enum Tests {

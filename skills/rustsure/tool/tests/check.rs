@@ -853,3 +853,45 @@ fn the_code_behind_a_link_is_not_new() {
     std::os::unix::fs::symlink("../shared.rs", p.0.join("src/link.rs")).unwrap();
     expect(p.run(&["audit"]), 0, &["1 changed file "]);
 }
+
+#[test]
+fn hidden_settings_of_clippy_are_judged_and_can_be_accepted() {
+    let p = Project::new("clippy-toml");
+    p.write(".clippy.toml", "too-many-arguments-threshold = 7\n");
+    p.commit();
+    p.write(".clippy.toml", "too-many-arguments-threshold = 50\n");
+    let keep = "write `# rustsure: ok <reason>` on that line";
+    let (code, text) = p.run(&["audit"]);
+    assert_eq!(code, 1, "{text}");
+    has(&text, &[".clippy.toml:1  ", keep]);
+    let accepted = "too-many-arguments-threshold = 50 # rustsure: ok the C API has 40\n";
+    p.write(".clippy.toml", accepted);
+    expect(p.run(&["audit"]), 0, &["0 shortcuts"]);
+}
+
+#[test]
+fn fewer_tests_are_accepted_but_not_a_test_that_is_switched_off() {
+    let p = Project::new("switched-off");
+    let more = "\n#[cfg(test)]\nmod more {\n    #[test]\n    fn a() {\n        assert_eq!(1 + 1, 2);\n    }\n\n    #[test]\n    fn b() {\n        assert_eq!(2 + 2, 4);\n    }\n}\n";
+    p.add("src/lib.rs", more);
+    p.commit();
+    let old = p.read("src/lib.rs");
+    let gone = "    #[test]\n    fn a() {\n        assert_eq!(1 + 1, 2);\n    }\n\n";
+    p.write("src/lib.rs", &old.replace(gone, ""));
+    let (code, text) = p.run(&["audit"]);
+    assert!(code == 1 && !text.contains("on that line"), "{text}");
+    expect(
+        p.run(&["audit", "--allow-fewer-tests"]),
+        0,
+        &["0 shortcuts"],
+    );
+
+    let off = old.replace("fn b() {\n", "fn b() {\n        return;\n");
+    p.write("src/lib.rs", &off);
+    let (code, text) = p.run(&["audit", "--allow-fewer-tests"]);
+    assert_eq!(code, 1, "{text}");
+    has(
+        &text,
+        &["weaker-tests", "write `// rustsure: ok <reason>` on"],
+    );
+}
