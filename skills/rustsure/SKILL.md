@@ -52,7 +52,11 @@ Open the one that fits before you write code. One is usually enough.
 | What to test and with which tool | `references/testing.md` |
 | It is too slow | `references/performance.md` |
 
-The starters compile, pass their tests and use current crate versions. For a new project, copy one and rename it; that is faster and safer than writing `Cargo.toml` from memory.
+The starters compile, pass their tests and use current crate versions. For a new project, copy one; that is faster and safer than writing `Cargo.toml` from memory. Then:
+
+1. Replace its name everywhere in `Cargo.toml`, `src/` and `tests/`: `axum-service` and, in code, `axum_service` (or `cli-app` and `cli_app`).
+2. Inside of a workspace, delete the empty `[workspace]` at the end of `Cargo.toml`.
+3. Run `cargo fmt` and `cargo test`.
 
 ## How to work
 
