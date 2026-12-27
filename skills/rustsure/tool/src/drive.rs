@@ -456,6 +456,11 @@ fn with_files(root: &Path, part: Option<&Path>, task: &str) -> String {
     text
 }
 
+/// Agents like to write `cd "<folder>" && cargo test | tail`. Where only some commands are
+/// allowed, that line is not, and a small model then gives up on testing at all.
+const COMMANDS: &str = "You are in the folder of the project already. Start every command alone, such as `cargo test`, \
+     without `cd`, `&&` or `|` around it: a longer line may not be allowed. Write files only inside this folder.";
+
 fn write_prompt(task: &str, outline: &str, advice: &str, facts: &str) -> String {
     // Tests that a small model invents for a port are wrong as often as the port is.
     let tests = if facts.is_empty() {
@@ -465,7 +470,7 @@ fn write_prompt(task: &str, outline: &str, advice: &str, facts: &str) -> String 
         "Write no tests for the calls in the list below, only the code. Run `cargo check` before you finish."
     };
     let mut prompt = format!(
-        "{task}\n\n{outline} Read the files that matter first, then edit the files. {tests}\n"
+        "{task}\n\n{outline} Read the files that matter first, then edit the files. {tests} {COMMANDS}\n"
     );
     if !advice.is_empty() {
         prompt += &format!("\nThese mistakes are made most often in this kind of project. Avoid each of them:\n{advice}");
@@ -505,7 +510,7 @@ fn fix_prompt(task: &str, report: &str, again: bool, advice: &str, facts: &str) 
          If a test fails, let the task decide what is wrong: the code or the test. \
          Keep the names, the parameters and the types that the task asks for. \
          {tests}, do not silence warnings, do not use `unwrap()` outside tests. \
-         Run `cargo test` before you finish.\n\n{advice}\
+         Run `cargo test` before you finish. {COMMANDS}\n\n{advice}\
          The task was:\n{task}\n{facts}"
     )
 }
@@ -549,7 +554,7 @@ fn test_prompt(task: &str, work: &Work, facts: &str) -> String {
          For every function: one normal case, then unusual input (empty, negative, very large, non-ASCII), \
          then the errors. What a test expects comes from the task, not from what the code does now. \
          If a test shows a mistake in the code, correct the code. Change nothing else. \
-         Run `cargo test` before you finish.\n\n\
+         Run `cargo test` before you finish. {COMMANDS}\n\n\
          The task was:\n{task}\n{facts}",
         work.code(true)
     )
@@ -607,7 +612,7 @@ fn review_prompt(task: &str, work: &Work, gone: &str, advice: &str, facts: &str)
          If that is not so, correct it.\n\n\
          {list}\
          Answer with one short line for each sentence and each point: where it is in the code, and `right` or `corrected`. \
-         If everything is right, change nothing. If you changed something, run `cargo test` before you finish.\n{facts}"
+         If everything is right, change nothing. If you changed something, run `cargo test` before you finish. {COMMANDS}\n{facts}"
     )
 }
 
