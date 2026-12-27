@@ -143,6 +143,30 @@ fn api_shows_how_the_project_can_write_it() {
     );
 }
 
+/// Many crates have one main type with their own name: `url::Url`, `bytes::Bytes`.
+#[test]
+fn api_tells_a_type_from_the_crate_with_its_name() {
+    let p = Project::new("extra = { path = \"extra\" }\n");
+    let package = "[package]\nname = \"extra\"\nversion = \"0.2.0\"\nedition = \"2021\"\n";
+    p.write("extra/Cargo.toml", package);
+    p.write(
+        "extra/src/lib.rs",
+        "\
+pub struct Another;
+impl Another { pub fn open() -> Another { Another } }
+pub struct Extra;
+impl Extra { pub fn open() -> Extra { Extra } }
+",
+    );
+    let (_, text) = p.run(&["api", "extra", "Extra::open"]);
+    has(&text, &["pub fn open() -> Extra "]);
+    assert!(!text.contains("-> Another"), "{text}");
+    // With the name of the crate in front it is the same question.
+    let (_, text) = p.run(&["api", "extra", "extra::Extra::open"]);
+    has(&text, &["pub fn open() -> Extra "]);
+    assert!(!text.contains("-> Another"), "{text}");
+}
+
 #[test]
 fn api_never_offers_what_cannot_be_used() {
     let p = with_shapes();
