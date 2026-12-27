@@ -11,7 +11,7 @@ The findings appear on the changed lines. GitHub shows at most ten errors and te
 On other CI systems:
 
 ```sh
-cargo install --locked --git https://github.com/EftodeAndreiFAF242/rustsure --tag v0.3.1 rustsure
+cargo install --locked --git https://github.com/EftodeAndreiFAF242/rustsure --tag v0.4.0 rustsure
 git fetch origin main
 rustsure check --base origin/main
 ```

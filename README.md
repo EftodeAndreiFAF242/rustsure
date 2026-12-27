@@ -24,7 +24,7 @@ cd your-project
 rustsure audit --base HEAD~20
 ```
 
-This compares your files with the state 20 commits ago. In a younger project, use a smaller number. It builds nothing and sends nothing. For the change in the picture it prints:
+This compares your files with the state 20 commits ago. In a younger project, it compares with the first commit. It builds nothing and sends nothing. For the change in the picture it prints:
 
 ```console
 $ rustsure audit
@@ -89,7 +89,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0 # to compare with the base branch
-      - uses: EftodeAndreiFAF242/rustsure@v0.3.1
+      - uses: EftodeAndreiFAF242/rustsure@v0.4.0
 ```
 
 The findings appear on the changed lines. It needs no token, so pull requests from forks work too.
