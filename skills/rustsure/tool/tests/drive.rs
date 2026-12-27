@@ -191,6 +191,14 @@ fn act(action: &str) {
         "in-part" => add("crates/a/src/lib.rs", DOUBLE),
         "readme" => add("README.md", "It is done.\n"),
         "loose-file" => add("src/extra.rs", "pub fn extra() -> u8 {\n    1 +\n}\n"),
+        "odd-files" => {
+            add("tests/ui/fails.rs", "fn main() { 1 + }\n");
+            add("tests/ui/crate/Cargo.toml", "[package]\nname = \"x\"\n");
+            add("src/bin/other.rs", "fn main() {}\n");
+            add("src/match.rs", "//! Nothing yet.\n");
+            let lib = std::fs::read_to_string("src/lib.rs").unwrap();
+            std::fs::write("src/lib.rs", format!("pub mod r#match;\n{lib}")).unwrap();
+        }
         "name-it" => {
             let lib = std::fs::read_to_string("src/lib.rs").unwrap();
             std::fs::write("src/lib.rs", format!("pub mod extra;\n{lib}")).unwrap();
@@ -682,4 +690,13 @@ fn a_task_can_come_from_a_part_of_the_workspace() {
         &[&format!("in the folder `{}`", folder.display())],
     );
     has(&out, &["finished after 2 rounds", "new tests: 1"]);
+}
+
+/// Code that must not compile, a second binary, and a name that is a keyword.
+#[test]
+fn files_that_are_left_out_on_purpose_are_no_problem() {
+    let p = Project::new();
+    let (code, out) = p.drive("good+odd-files nothing", &[]);
+    assert_eq!(code, 0, "{out}");
+    has(&out, &["finished after 2 rounds"]);
 }

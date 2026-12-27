@@ -550,7 +550,7 @@ fn review_prompt(task: &str, work: &Work, gone: &[String], advice: &str, facts: 
     let code = if code.is_empty() {
         "No Rust function was changed or added so far. Is that right for this task?\n\n".into()
     } else {
-        format!("This is the new code, without its tests:\n\n{code}")
+        format!("This is the new code, without its tests. It is in the files already, and not committed yet:\n\n{code}")
     };
     let mut open = String::new();
     if !work.untested().is_empty() {

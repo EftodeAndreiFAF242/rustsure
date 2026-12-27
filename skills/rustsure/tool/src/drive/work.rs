@@ -12,8 +12,10 @@ use std::path::Path;
 /// Longer than this does not fit well into the context of a small model.
 const MOST_BYTES: usize = 12_000;
 
-/// Folders with Rust files that are meant to be left out of the build.
-const NOT_BUILT: [&str; 6] = [
+/// Folders with Rust files that are often left out of the build on purpose, for example
+/// code that must not compile. Cargo finds the real tests in `tests/` by itself.
+const NOT_BUILT: [&str; 7] = [
+    "tests",
     "fixtures",
     "testdata",
     "ui",
@@ -436,7 +438,7 @@ pub fn not_compiled(root: &Path, diff: &Diff) -> Result<Vec<String>, String> {
                     return true;
                 }
             }
-            source.contains(&format!("{file}\""))
+            source.contains(&format!("{file}\"")) || source.contains(&format!("mod r#{name};"))
         };
         let in_other = others.iter().any(|folder| path.starts_with(*folder));
         if !in_other && !targets.contains(&place(path)) && !sources.iter().any(named) {
