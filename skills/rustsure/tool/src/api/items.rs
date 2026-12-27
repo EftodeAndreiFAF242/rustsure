@@ -40,6 +40,8 @@ pub struct Item {
     pub deprecated: bool,
     pub hidden: bool,
     pub unstable: bool,
+    /// The derive macros that may write methods, each with its condition.
+    pub derives: Vec<(String, Vec<Cfg>)>,
     /// What a `use` or a type alias points to, and the type that an `impl` is for.
     pub path: Vec<String>,
     /// Methods, variants, public fields, the items of a module with a body.
@@ -92,6 +94,7 @@ struct Attributes {
     deprecated: bool,
     hidden: bool,
     unstable: bool,
+    derives: Vec<(String, Vec<Cfg>)>,
     exported: bool,
     files: Vec<String>,
     /// The function is a macro: how to call it, and its name if that is different.
@@ -169,6 +172,7 @@ impl Reader<'_> {
             deprecated: a.deprecated,
             hidden: a.hidden,
             unstable: a.unstable,
+            derives: a.derives.clone(),
             path: Vec::new(),
             inside: Vec::new(),
             elsewhere: false,
@@ -458,6 +462,7 @@ impl Reader<'_> {
                     deprecated: a.deprecated,
                     hidden: a.hidden,
                     unstable: a.unstable,
+                    derives: Vec::new(),
                     path: Vec::new(),
                     inside: Vec::new(),
                     elsewhere: false,
@@ -494,12 +499,21 @@ impl Reader<'_> {
         match t.text(at) {
             "cfg" => a.cfg.extend(self.cfg(arguments)),
             "cfg_attr" => {
-                // Not the condition, only what matters here whether it holds or not.
-                let rest = self.until_sign(arguments.start, arguments.end, ",") + 1;
+                let mut rest = self.until_sign(arguments.start, arguments.end, ",") + 1;
                 if matches!(t.text(rest), "path" | "macro_export") {
+                    // These matter here whether the condition holds or not.
                     self.attribute(rest..arguments.end, a);
                 }
+                let condition = self.cfg(arguments.start..rest - 1);
+                while rest < arguments.end {
+                    let next = self.until_sign(rest, arguments.end, ",");
+                    if t.text(rest) == "derive" {
+                        self.derives(t.inside(rest + 1), &condition, a);
+                    }
+                    rest = next + 1;
+                }
             }
+            "derive" => self.derives(arguments, &[], a),
             "deprecated" | "rustc_deprecated" => a.deprecated = true,
             "doc" => a.hidden |= t.text(at + 2) == "hidden",
             "unstable" => a.unstable = true,
@@ -516,6 +530,32 @@ impl Reader<'_> {
                 a.macro_call = Some((call, self.name(arguments.start)));
             }
             _ => {}
+        }
+    }
+
+    /// `Debug, derive_more::IsVariant`. Those that only write a trait are left out.
+    fn derives(&self, range: Range<usize>, condition: &[Cfg], a: &mut Attributes) {
+        const ONLY_TRAITS: &[&str] = &[
+            "Clone",
+            "Copy",
+            "Debug",
+            "Default",
+            "Deserialize",
+            "Eq",
+            "Hash",
+            "Ord",
+            "PartialEq",
+            "PartialOrd",
+            "Serialize",
+        ];
+        let mut at = range.start;
+        while at < range.end {
+            let next = self.until_sign(at, range.end, ",");
+            let name = self.name(next - 1);
+            if !name.is_empty() && !ONLY_TRAITS.contains(&name.as_str()) {
+                a.derives.push((name, condition.to_vec()));
+            }
+            at = next + 1;
         }
     }
 

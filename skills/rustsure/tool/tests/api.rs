@@ -167,6 +167,48 @@ impl Extra { pub fn open() -> Extra { Extra } }
     assert!(!text.contains("-> Another"), "{text}");
 }
 
+/// `derive_more`, `bitflags` and others write methods that no line of the source shows.
+#[test]
+fn api_does_not_deny_a_method_that_a_macro_can_write() {
+    let p = Project::new("extra = { path = \"extra\" }\n");
+    let package = "[package]\nname = \"extra\"\nversion = \"0.2.0\"\nedition = \"2021\"\n";
+    p.write(
+        "extra/Cargo.toml",
+        &format!("{package}[features]\nask = []\n"),
+    );
+    p.write(
+        "extra/src/lib.rs",
+        "\
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = \"ask\", derive(more::IsVariant))]
+pub enum Key { Enter }
+#[derive(Debug)]
+pub struct Row;
+impl Row { other::getters!(); }
+#[derive(Debug, Clone)]
+pub struct Plain;
+",
+    );
+    let api = |name: &str| p.run(&["api", "extra", name]).1;
+    let key = api("Key::is_enter");
+    has(
+        &key,
+        &[
+            "The source of `extra::Key` (src/lib.rs:3) shows no `is_enter`.",
+            "A macro can add it: derive(IsVariant) (needs the feature `ask`, off in this project)",
+        ],
+    );
+    assert!(!key.contains("of its own"), "{key}");
+    has(&api("Row::name"), &["A macro can add it: getters!"]);
+    // Here nothing is hidden, so the answer is clear.
+    let plain = api("Plain::name");
+    has(
+        &plain,
+        &["`extra::Plain` (src/lib.rs:8) has no `name` of its own."],
+    );
+    assert!(!plain.contains("A macro"), "{plain}");
+}
+
 #[test]
 fn api_never_offers_what_cannot_be_used() {
     let p = with_shapes();

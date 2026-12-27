@@ -758,12 +758,18 @@ fn on_the_type(
         .collect();
     for path in types.iter().take(3) {
         let place = crates.with(path.target, |i| format!("{}:{}", i.file, i.line));
-        out.push(format!(
-            "`{}` ({}) has no `{}` of its own.",
-            path.path,
-            place.unwrap_or_default(),
-            query.name
-        ));
+        let place = format!("`{}` ({})", path.path, place.unwrap_or_default());
+        let writers = writers(crates, path.target);
+        if writers.is_empty() {
+            out.push(format!("{place} has no `{}` of its own.", query.name));
+        } else {
+            // It would be wrong to say that there is none.
+            out.push(format!("The source of {place} shows no `{}`.", query.name));
+            out.push(format!(
+                "  A macro can add it: {}. `cargo check` tells you if it is there.",
+                writers.join(", ")
+            ));
+        }
         let traits = traits(crates, path.target);
         if !traits.is_empty() {
             let traits = list(&traits);
@@ -771,19 +777,41 @@ fn on_the_type(
                 "  A trait can have it. The type implements: {traits}"
             ));
         }
-        let by = crates.with(path.target, |i| i.written_by().map(String::from));
-        // A macro like `cfg_net!` only puts a condition on it.
-        if let Some(name) = by
-            .flatten()
-            .filter(|name| !crates.is_gate(path.target, name))
-        {
-            out.push(format!(
-                "  The macro {name}! writes this type and can add methods that are not in the source."
-            ));
-        }
         out.extend(derefs(crates, path.target));
     }
     out
+}
+
+/// The macros that can add methods to a type which are not in the source.
+fn writers(crates: &Crates, target: Target) -> Vec<String> {
+    let mut out = BTreeSet::new();
+    for real in crates.real(target, 0) {
+        let Target::Item(c, m, i) = real else {
+            continue;
+        };
+        let krate = crates.get(c);
+        let item = &krate.modules[m].items[i];
+        // A macro like `cfg_net!` only puts a condition on it.
+        let by = item.written_by().filter(|by| !crates.is_gate(real, by));
+        out.extend(by.map(|name| format!("{name}!")));
+        for (name, condition) in &item.derives {
+            out.extend(match cfg::state(condition, &krate.known) {
+                State::On => Some(format!("derive({name})")),
+                State::Off(why) => Some(format!("derive({name}) ({why})")),
+                State::Gone => None,
+            });
+        }
+        let blocks = crates.impls(c).get(&real).cloned().unwrap_or_default();
+        let parts = blocks.iter().flat_map(|(i, _)| &krate.impls[*i].1.inside);
+        for call in parts.filter(|part| part.kind == Kind::Call) {
+            // The names that a macro of this crate always writes were found before.
+            let made = krate.written_by(&call.name);
+            if made.is_empty() || made.iter().any(|item| item.name.starts_with('$')) {
+                out.insert(format!("{}!", call.name));
+            }
+        }
+    }
+    out.into_iter().collect()
 }
 
 /// The traits that a type has an `impl` for in its own crate.
