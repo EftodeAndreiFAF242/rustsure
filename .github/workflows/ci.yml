@@ -24,10 +24,19 @@ jobs:
         working-directory: skills/rustsure/tool
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7 # the tests of `original` skip themselves without these two
+        with:
+          node-version: 24
+      - uses: actions/setup-python@v7
+        with:
+          python-version: 3.x
       - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt && rustup default stable
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+      - name: The script of the action, for all events and checkouts
+        shell: bash
+        run: bash "$GITHUB_WORKSPACE/.github/action-test.sh"
 
   oldest-rust:
     runs-on: ubuntu-latest
@@ -62,6 +71,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - uses: actions/setup-python@v7
+        with:
+          python-version: 3.x
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       - if: github.event_name == 'schedule'
         run: cargo update --manifest-path checks/Cargo.toml
@@ -130,3 +145,14 @@ jobs:
         run: |
           test "${{ steps.bad.outcome }}" = failure
           grep -q '^::error file=src/lib.rs,line=15,title=rustsure%3A unwrap::' "$RUNNER_TEMP/rustsure.txt"
+
+  the-action-in-a-container: # other paths, and files that belong to another user
+    runs-on: ubuntu-latest
+    container: rust
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./
+        with:
+          base: HEAD
+          command: audit
+          args: --dir skills/rustsure/tool
