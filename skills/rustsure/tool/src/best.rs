@@ -1,7 +1,10 @@
 //! Remembers the best state of the work, so that a bad round cannot spoil it.
 
-use crate::git::{self, Diff};
+use crate::git::Diff;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::SystemTime;
 
 /// How far the work is. A later one in this order is better.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -45,13 +48,50 @@ impl Quality {
     }
 }
 
-/// Every changed file with its content. None is a deleted file.
-pub type Files = Vec<(PathBuf, Option<Vec<u8>>)>;
+/// Bigger files are not kept in memory. No source file comes near this.
+const MOST_BYTES: u64 = 10_000_000;
+
+/// A file as it was at one moment.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Content {
+    Missing,
+    Kept(Vec<u8>),
+    /// Too big to keep: its size and its date, to see that it changed.
+    Big(u64, Option<SystemTime>),
+}
+
+impl Content {
+    fn read(file: &Path) -> Content {
+        match std::fs::metadata(file) {
+            Ok(about) if about.len() > MOST_BYTES => {
+                Content::Big(about.len(), about.modified().ok())
+            }
+            _ => std::fs::read(file).map_or(Content::Missing, Content::Kept),
+        }
+    }
+
+    /// As git would check it out, with the line ends of this system.
+    fn in_commit(root: &Path, commit: &str, path: &Path) -> Content {
+        let name = path.to_string_lossy().replace('\\', "/");
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["cat-file", "--filters", &format!("{commit}:./{name}")])
+            .output();
+        match out {
+            Ok(out) if out.status.success() => Content::Kept(out.stdout),
+            _ => Content::Missing,
+        }
+    }
+}
+
+/// Every changed file with its content.
+pub type Files = Vec<(PathBuf, Content)>;
 
 pub fn files(root: &Path, diff: &Diff) -> Files {
     let paths = diff.changes.iter().map(|change| change.path.clone());
     paths
-        .map(|path| (path.clone(), std::fs::read(root.join(path)).ok()))
+        .map(|path| (path.clone(), Content::read(&root.join(path))))
         .collect()
 }
 
@@ -70,33 +110,43 @@ impl Best {
         }
     }
 
-    /// Brings the files back. What is there now moves to `target/rustsure/taken-back`.
-    pub fn restore(&self, root: &Path, now: &Diff, base: &str) -> Result<(), String> {
-        let mut paths: Vec<&PathBuf> = now.changes.iter().map(|change| &change.path).collect();
-        paths.extend(self.files.iter().map(|(path, _)| path));
-        for path in paths {
-            let file = root.join(path);
-            let failed = |e: std::io::Error| format!("could not restore {}: {e}", file.display());
-            let wanted = match self.files.iter().find(|(known, _)| known == path) {
-                Some((_, content)) => content.clone(),
-                None => git::content(root, base, path),
-            };
-            let current = std::fs::read(&file).ok();
-            if current == wanted {
-                continue;
-            }
-            if let Some(current) = current {
-                let copy = root.join("target/rustsure/taken-back").join(path);
-                std::fs::create_dir_all(copy.parent().unwrap_or(root)).map_err(failed)?;
-                std::fs::write(copy, current).map_err(failed)?;
-            }
-            match wanted {
-                Some(content) => std::fs::write(&file, content).map_err(failed)?,
-                None => std::fs::remove_file(&file).map_err(failed)?,
-            }
-        }
-        Ok(())
+    pub fn restore(&self, root: &Path, now: &Diff, base: Option<&str>) -> Result<(), String> {
+        restore(root, &self.files, now, base)
     }
+}
+
+/// Brings the files back. What is there now moves to `target/rustsure/taken-back`.
+/// Without a commit as `base`, `wanted` has every file of the project.
+fn restore(root: &Path, wanted: &Files, now: &Diff, base: Option<&str>) -> Result<(), String> {
+    let mut paths: BTreeSet<&PathBuf> = now.changes.iter().map(|change| &change.path).collect();
+    paths.extend(wanted.iter().map(|(path, _)| path));
+    for path in paths {
+        let file = root.join(path);
+        let failed = |e: std::io::Error| format!("could not restore {}: {e}", file.display());
+        let content = match (wanted.iter().find(|(known, _)| known == path), base) {
+            (Some((_, content)), _) => content.clone(),
+            (None, Some(base)) => Content::in_commit(root, base, path),
+            (None, None) => Content::Missing,
+        };
+        let current = Content::read(&file);
+        if current == content || matches!(content, Content::Big(..)) {
+            continue;
+        }
+        if current != Content::Missing {
+            let copy = root.join("target/rustsure/taken-back").join(path);
+            std::fs::create_dir_all(copy.parent().unwrap_or(root)).map_err(failed)?;
+            std::fs::copy(&file, copy).map_err(failed)?;
+        }
+        match content {
+            Content::Kept(content) => {
+                // The folder may be gone as well.
+                std::fs::create_dir_all(file.parent().unwrap_or(root)).map_err(failed)?;
+                std::fs::write(&file, content).map_err(failed)?;
+            }
+            _ => std::fs::remove_file(&file).map_err(failed)?,
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -28,7 +28,7 @@ pub fn run(root: &Path, plan: &Plan, options: &Options) -> Result<ExitCode, Stri
         return Err("usage: rustsure drive \"<task>\" -- <agent command>, for example: rustsure drive \"Add a --json flag\" -- opencode run --model ollama/qwen3.5:9b".into());
     }
     // The agent may commit its work, so compare with where it started.
-    let base = options.base.clone().or_else(|| git::head(root));
+    let base = start(root, options.base.as_deref());
     let tidy = check::formatted(root);
     let (advice, languages) = scan::for_prompt(root)?;
     let mut original = record::original(root, plan, &languages)?;
@@ -104,12 +104,8 @@ pub fn run(root: &Path, plan: &Plan, options: &Options) -> Result<ExitCode, Stri
         match &best {
             Some(best) if quality.is_worse_than(best.quality) => {
                 bad_rounds += 1;
-                if let (Some(base), true) = (&base, bad_rounds == 2 || round == plan.rounds) {
-                    println!("\n=== rustsure drive: that made it worse, so the better state from before is back");
-                    println!(
-                        "    (the files that were taken back are in target/rustsure/taken-back)"
-                    );
-                    best.restore(root, &diff, base)?;
+                if bad_rounds == 2 || round == plan.rounds {
+                    take_back(root, best, base.as_deref())?;
                     code = u8::from(best.quality != Quality::Passes);
                     report.clone_from(&best.report);
                     bad_rounds = 0;
@@ -145,6 +141,9 @@ pub fn run(root: &Path, plan: &Plan, options: &Options) -> Result<ExitCode, Stri
         last_files = files(root, &git::diff(root, base.as_deref())?);
         round += 1;
     }
+    if let (Some(best), true) = (&best, bad_rounds > 0) {
+        take_back(root, best, base.as_deref())?;
+    }
     println!(
         "\n=== rustsure drive: stopped after {}",
         counted(round.min(plan.rounds) as usize, "round")
@@ -152,6 +151,31 @@ pub fn run(root: &Path, plan: &Plan, options: &Options) -> Result<ExitCode, Stri
     let (code, report) = check(root, base.as_deref(), options)?;
     print!("{report}");
     Ok(ExitCode::from(code))
+}
+
+/// The commit that the work is compared with. A branch can move on while the agent
+/// works, and what is new there is not ours, so take the point where this work left it.
+fn start(root: &Path, base: Option<&str>) -> Option<String> {
+    let Some(base) = base else {
+        return git::head(root);
+    };
+    let out = Command::new("git")
+        .args(["merge-base", base, "HEAD"])
+        .current_dir(root)
+        .output();
+    let commit = out.map_or_else(|_| Vec::new(), |out| out.stdout);
+    let commit = String::from_utf8_lossy(&commit).trim().to_string();
+    Some(if commit.is_empty() {
+        base.into()
+    } else {
+        commit
+    })
+}
+
+fn take_back(root: &Path, best: &Best, base: Option<&str>) -> Result<(), String> {
+    println!("\n=== rustsure drive: that made it worse, so the better state from before is back");
+    println!("    (the files that were taken back are in target/rustsure/taken-back)");
+    best.restore(root, &git::diff(root, base)?, base)
 }
 
 /// The files that the task names, such as the original of a port. A small model
