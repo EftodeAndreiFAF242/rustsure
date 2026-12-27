@@ -88,7 +88,7 @@ cargo test --test hidden
 
 **llama.cpp or LM Studio instead of Ollama?** Both offer the same kind of address, so only `baseURL` and the name of the model change in `opencode.json`. We have not measured these two:
 
-- llama.cpp: `llama-server -hf ggml-org/gpt-oss-20b-GGUF -c 65536 --jinja`, then `http://127.0.0.1:8080/v1`
+- llama.cpp: `llama-server -hf ggml-org/gpt-oss-20b-GGUF -c 65536 --jinja --port 8080`, then `http://127.0.0.1:8080/v1`
 - LM Studio: set the context length when you load the model, start its server, then `http://127.0.0.1:1234/v1`
 
 ## Which model
@@ -113,9 +113,9 @@ gpt-oss is the largest and still faster than the 9B models, because it uses only
 | Agent | Command after `--` | Good to know |
 |---|---|---|
 | [OpenCode](https://opencode.ai/docs) | `opencode run --model ollama/gpt-oss:20b` | our numbers come from this one |
-| [Qwen Code](https://qwenlm.github.io/qwen-code-docs) | `qwen --approval-mode auto-edit` | allow `cargo` in its settings |
+| [Qwen Code](https://qwenlm.github.io/qwen-code-docs) | `qwen --approval-mode auto-edit` | allow `cargo` in `.qwen/settings.json`: `{"permissions": {"allow": ["Bash(cargo *)"]}}` |
 | [Codex](https://learn.chatgpt.com/docs) | `codex exec --oss --local-provider ollama -m gpt-oss:20b --sandbox workspace-write -` | on Windows it can only read, until you add the two lines below |
-| [Claude Code](https://docs.ollama.com/integrations/claude-code) | `claude -p --model gpt-oss:20b --permission-mode acceptEdits` | needs the three settings below |
+| [Claude Code](https://docs.ollama.com/integrations/claude-code) | `claude -p --model gpt-oss:20b --permission-mode acceptEdits --allowedTools "Bash(cargo *)"` | needs the settings below |
 | [Goose](https://github.com/aaif-goose/goose) | `goose run --no-session --with-builtin developer -i -` | set `GOOSE_PROVIDER`, `GOOSE_MODEL` and `GOOSE_MODE=auto` |
 | [Aider](https://aider.chat) | `aider --model ollama_chat/gpt-oss:20b --yes-always --message {}` | set `OLLAMA_API_BASE=http://127.0.0.1:11434` |
 
