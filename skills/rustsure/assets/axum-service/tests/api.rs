@@ -12,7 +12,7 @@ use sqlx::sqlite::SqlitePoolOptions;
 use tower::ServiceExt;
 
 async fn test_app() -> Router {
-    // Every connection to `:memory:` is its own empty database, so keep exactly one.
+    // Connections to one database in memory lock each other out, so keep exactly one.
     let db = SqlitePoolOptions::new()
         .max_connections(1)
         .connect("sqlite::memory:")
