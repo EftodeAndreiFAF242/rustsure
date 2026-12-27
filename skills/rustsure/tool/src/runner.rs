@@ -245,6 +245,14 @@ impl Log {
         self.programs.last().map(|(name, _)| name.as_str())
     }
 
+    /// Is there a line about this test? `test a::name ... ok`, `test name::case_1 ... ok`
+    pub fn names_test(&self, name: &str) -> bool {
+        let tests = self.stdout.lines().filter_map(|l| l.strip_prefix("test "));
+        tests
+            .filter_map(|line| line.split([' ', '(']).next())
+            .any(|path| path.split("::").any(|part| part == name))
+    }
+
     /// The tests that did not end: `test a::b has been running for over 60 seconds`, or
     /// `test a::b ... ` and nothing more, when only one test may run at a time.
     pub fn stuck(&self) -> Vec<&str> {
@@ -464,6 +472,11 @@ mod tests {
         let one_at_a_time = "running 2 tests\ntest a ... ok\ntest t::b ... ";
         assert_eq!(log(&[(true, one_at_a_time)]).stuck(), ["t::b"]);
         assert!(log(&[GOOD]).stuck().is_empty());
+        let done = log(&[(
+            true,
+            "test a::b - should panic ... ok\ntest c::case_1 ... ok\n",
+        )]);
+        assert!(done.names_test("b") && done.names_test("c") && !done.names_test("case"));
     }
 
     #[test]

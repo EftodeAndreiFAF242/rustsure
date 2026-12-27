@@ -209,8 +209,9 @@ pub fn diff(root: &Path, base: Option<&str>) -> Result<Diff, String> {
             .map(PathBuf::from)
             .filter(|path| !is_built(root, path, &mut build_folders))
             .map(|path| Change {
+                // The code behind a link was there before.
+                is_new: !root.join(&path).is_symlink(),
                 path,
-                is_new: true,
                 ..Change::default()
             }),
     );

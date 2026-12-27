@@ -6,6 +6,7 @@ use crate::format::{self, Found};
 use crate::git::{self, Change, Diff};
 use crate::github::{self, Mark};
 use crate::json::Json;
+use crate::lex;
 pub use crate::runner::kill_tree;
 use crate::runner::{self, End, Log};
 use std::collections::{BTreeSet, HashMap};
@@ -137,7 +138,7 @@ fn stages(root: &Path, options: &Options, marks: &mut Vec<Mark>) -> Result<Verdi
             Verdict::Incomplete
         });
     }
-    let tests = test_stage(root, options, marks)?;
+    let tests = test_stage(root, options, &diff, marks)?;
     Ok(match tests {
         _ if failed => Verdict::Fail,
         Tests::Failed => Verdict::Fail,
@@ -913,7 +914,12 @@ enum Tests {
     NoneRan,
 }
 
-fn test_stage(root: &Path, options: &Options, marks: &mut Vec<Mark>) -> Result<Tests, String> {
+fn test_stage(
+    root: &Path,
+    options: &Options,
+    diff: &Diff,
+    marks: &mut Vec<Mark>,
+) -> Result<Tests, String> {
     let mut command = Command::new("cargo");
     command
         .arg("test")
@@ -942,6 +948,10 @@ fn test_stage(root: &Path, options: &Options, marks: &mut Vec<Mark>) -> Result<T
         } else {
             println!("  none  test    0 tests ran{skipped}");
             return Ok(Tests::NoneRan);
+        }
+        // With options the user may have chosen some of the tests.
+        if options.cargo_args.is_empty() {
+            note_missed(root, diff, &log, marks);
         }
         return Ok(Tests::Passed);
     }
@@ -990,6 +1000,56 @@ fn test_stage(root: &Path, options: &Options, marks: &mut Vec<Mark>) -> Result<T
     }
     println!();
     Ok(Tests::Failed)
+}
+
+/// A new test in a file that no `mod` names, or behind a `cfg`, is never compiled. It
+/// proves nothing, and nobody notices.
+fn note_missed(root: &Path, diff: &Diff, log: &Log, marks: &mut Vec<Mark>) {
+    let mut missed = Vec::new();
+    for change in diff.changes.iter().filter(|c| c.has_extension("rs")) {
+        let source = std::fs::read_to_string(root.join(&change.path)).unwrap_or_default();
+        for (line, name) in new_tests(change, &source) {
+            if !log.names_test(&name) {
+                let file = change.path.to_string_lossy().replace('\\', "/");
+                missed.push((file, line, name));
+            }
+        }
+    }
+    let Some((file, line, name)) = missed.first() else {
+        return;
+    };
+    let count = counted(missed.len(), "new test");
+    println!("        note: {count} did not run, for example `{name}` ({file}:{line}). Its file may belong to no `mod` and no target, or a `cfg` leaves it out.");
+    marks.extend(missed.into_iter().map(|(file, line, name)| Mark {
+        blocks: false,
+        file,
+        line,
+        title: "test did not run".into(),
+        text: format!("`{name}` is new, and cargo did not run it"),
+    }));
+}
+
+/// The line and the name of each `#[test]` that came with this change.
+fn new_tests(change: &Change, source: &str) -> Vec<(usize, String)> {
+    let lines = lex::scan(source);
+    let is_test = |code: &str| code.trim() == "#[test]" || code.trim().ends_with("::test]");
+    let mut found = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        if line.in_macro || !change.touches(i + 1) || !is_test(&line.code) {
+            continue;
+        }
+        let below = lines.iter().enumerate().skip(i + 1).take(8);
+        let mut names = below.filter_map(|(at, line)| {
+            let (_, name) = line.code.split_once("fn ")?;
+            let name: String = name
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
+            Some((at + 1, name))
+        });
+        found.extend(names.next().filter(|(_, name)| !name.is_empty()));
+    }
+    found
 }
 
 fn print_hung(log: &Log, limit: Duration) {
@@ -1098,6 +1158,19 @@ fn shorten(mut block: Vec<String>) -> Vec<String> {
 fn failed_test(block: &[String]) -> Option<Mark> {
     let name = block.first()?.strip_prefix("---- ")?;
     let name = name.trim_end_matches(" ----").trim_end_matches(" stdout");
+    if let Some((file, line)) = doc_test(name) {
+        return Some(Mark {
+            blocks: true,
+            file,
+            line,
+            title: "example in the documentation failed".into(),
+            text: block[1..]
+                .iter()
+                .map(|line| cut(line))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        });
+    }
     let at = block
         .iter()
         .position(|line| line.contains("panicked at "))?;
@@ -1107,13 +1180,9 @@ fn failed_test(block: &[String]) -> Option<Mark> {
         .trim_end_matches(':');
     let mut parts = place.rsplitn(3, ':').skip(1); // the column
     let line = parts.next()?.parse().ok()?;
-    let file = parts.next()?.replace('\\', "/");
-    if Path::new(&file).is_absolute() {
-        return None; // in a dependency, or in the temporary file of a doc test
-    }
     Some(Mark {
         blocks: true,
-        file,
+        file: parts.next()?.replace('\\', "/"),
         line,
         title: format!("test {name} failed"),
         text: block[at + 1..]
@@ -1122,6 +1191,13 @@ fn failed_test(block: &[String]) -> Option<Mark> {
             .collect::<Vec<_>>()
             .join("\n"),
     })
+}
+
+/// `src/lib.rs - half (line 7)`. The place in the panic is one in a temporary file.
+fn doc_test(name: &str) -> Option<(String, usize)> {
+    let (file, rest) = name.split_once(" - ")?;
+    let line = rest.rsplit_once("(line ")?.1.strip_suffix(')')?;
+    Some((file.replace('\\', "/"), line.parse().ok()?))
 }
 
 fn print_tail(text: &str, count: usize) {
@@ -1182,6 +1258,17 @@ mod tests {
             args("--test t -- -p", false),
             "--workspace --all-targets --test t"
         );
+    }
+
+    #[test]
+    fn finds_the_names_of_new_tests() {
+        let source = "#[test]\nfn old() {}\n#[test]\n#[ignore = \"x\"]\nfn a_1() {}\n#[tokio::test]\nasync fn b() {}\nconst X: &str = \"\n#[test]\nfn text() {}\n\";\n";
+        let change = Change {
+            added: (3..12).collect(),
+            ..Change::default()
+        };
+        let names = [(5, "a_1".to_string()), (7, "b".to_string())];
+        assert_eq!(new_tests(&change, source), names);
     }
 
     #[test]
@@ -1260,9 +1347,9 @@ mod tests {
         assert_eq!(block[1], "... (37 lines cut)");
         assert_eq!(block.last().unwrap(), "the reason");
         assert_eq!(failed_test(block).unwrap().line, 3);
-        let place = "thread 'a' panicked at /home/x/dep/src/lib.rs:3:5:";
-        let place = place.replace("/home", if cfg!(windows) { "C:/home" } else { "/home" });
-        assert_eq!(failed_test(&["---- a stdout ----".into(), place]), None);
+        let docs = ["---- src\\a.rs - b::half (line 7) stdout ----", "no"].map(String::from);
+        let mark = failed_test(&docs).unwrap();
+        assert_eq!((mark.file.as_str(), mark.line), ("src/a.rs", 7));
         assert!(cut(&"é".repeat(5000)).chars().count() < 420);
     }
 }

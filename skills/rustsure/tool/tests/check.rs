@@ -772,12 +772,25 @@ fn a_folder_without_a_project_gets_advice() {
 #[test]
 fn nobody_has_to_read_the_whole_report() {
     let p = Project::new("pipe");
-    let mut command = p.command(&["check", "--fast"]);
-    command.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = command.spawn().unwrap();
-    drop(child.stdout.take()); // like `| head -0`
-    let (code, text) = read(child.wait_with_output().unwrap());
-    assert_eq!((code, text.as_str()), (3, ""));
+    p.write("old.py", "def double(n):\n    return n * 2\n");
+    p.add("src/lib.rs", UNWRAP);
+    for args in [
+        &["check"][..],
+        &["check", "--fast"],
+        &["audit"],
+        &["scan"],
+        &["api", "demo"],
+        &["original"],
+        &["drive", "add a doubler", "--", "git", "--version"],
+        &["help"],
+    ] {
+        let mut command = p.command(args);
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = command.spawn().unwrap();
+        drop(child.stdout.take()); // like `| head -0`
+        let (code, text) = read(child.wait_with_output().unwrap());
+        assert_eq!((code, text.as_str()), (3, ""), "{args:?}");
+    }
 }
 
 #[test]
@@ -811,4 +824,32 @@ fn a_change_next_to_the_project_is_mentioned() {
             &["2 changed Rust files outside", "shared/src/lib.rs"],
         );
     }
+}
+
+#[test]
+fn a_new_test_that_never_ran_is_mentioned() {
+    let p = Project::new("orphan");
+    let test = "#[test]\nfn never() {\n    assert_eq!(1, 2);\n}\n";
+    p.write("tests/unit/orphan.rs", test);
+    let (_, text) = p.run(&["check", "--github"]);
+    has(
+        &text,
+        &[
+            "1 new test did not run, for example `never` (tests/unit/orphan.rs:2)",
+            "::warning file=tests/unit/orphan.rs,line=2,",
+        ],
+    );
+    p.write("tests/unit/main.rs", "mod orphan;\n");
+    let (code, text) = p.run(&["check"]);
+    assert!(code == 1 && !text.contains("did not run"), "{text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn the_code_behind_a_link_is_not_new() {
+    let p = Project::new("link");
+    p.write("shared.rs", UNWRAP.trim_start());
+    p.commit();
+    std::os::unix::fs::symlink("../shared.rs", p.0.join("src/link.rs")).unwrap();
+    expect(p.run(&["audit"]), 0, &["1 changed file "]);
 }
