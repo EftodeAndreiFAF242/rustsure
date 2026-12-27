@@ -23,7 +23,7 @@ It judges only the lines that changed, so you can use it in a large codebase fro
 | `rustsure check` | Format, Clippy, shortcuts and tests, in one short report |
 | `rustsure audit` | Only the shortcuts, in seconds and without a build |
 | `rustsure api <crate> <name>` | The real signature, in the version that your project uses |
-| `rustsure original` | For a port from Python or TypeScript: turns the real answers of the old program into Rust tests |
+| `rustsure original` | For a port from Python, TypeScript or JavaScript: turns the real answers of the old program into Rust tests |
 | `rustsure drive "<task>" -- <agent>` | Leads any agent, also one with a small local model, until the check passes |
 | `rustsure init` | Writes the steps into `AGENTS.md` |
 
