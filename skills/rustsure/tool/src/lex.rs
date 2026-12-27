@@ -260,16 +260,13 @@ fn mark_regions(lines: &mut [Line], source: &str) {
     let mut open: Vec<(Region, usize)> = Vec::new();
     let mut pending: Vec<Pending> = Vec::new();
     let is = |open: &[(Region, usize)], region| open.iter().any(|(r, _)| *r == region);
+    let attributes = attributes(lines, source);
 
-    for (line, raw) in lines.iter_mut().zip(source.split('\n')) {
+    for (line, (attribute, raw)) in lines.iter_mut().zip(attributes) {
         let code = line.code.clone();
         let waits = |pending: &[Pending], region| pending.iter().any(|p| p.region == region);
-        // `mod x;` below `#[cfg(test)]` belongs to it, although the `;` ends it.
-        let mut test = is(&open, Region::Test) || waits(&pending, Region::Test);
-        let mut off = is(&open, Region::Off) || waits(&pending, Region::Off);
-        let mut in_async = is_async(&open);
-
-        if let Some(region) = condition(&code, raw) {
+        let known = is(&open, Region::Test) || waits(&pending, Region::Test);
+        if let Some(region) = condition(&attribute, &raw, known) {
             if code.trim_start().starts_with("#![") {
                 open.push((region, depth));
             } else {
@@ -280,6 +277,10 @@ fn mark_regions(lines: &mut [Line], source: &str) {
                 });
             }
         }
+        // `mod x;` below `#[cfg(test)]` belongs to it, although the `;` ends it.
+        let mut test = is(&open, Region::Test) || waits(&pending, Region::Test);
+        let mut off = is(&open, Region::Off) || waits(&pending, Region::Off);
+        let mut in_async = is_async(&open);
         let bytes = code.as_bytes();
         for i in 0..bytes.len() {
             let Some(rest) = code.get(i..) else { continue };
@@ -326,8 +327,8 @@ fn mark_regions(lines: &mut [Line], source: &str) {
                 _ => {}
             }
         }
-        line.in_test = test || waits(&pending, Region::Test) || is(&open, Region::Test);
-        line.is_off = off || waits(&pending, Region::Off) || is(&open, Region::Off);
+        line.in_test = test;
+        line.is_off = off;
         line.in_async = in_async && !MAY_BLOCK.iter().any(|call| code.contains(call));
     }
 }
@@ -339,15 +340,37 @@ fn is_async(open: &[(Region, usize)]) -> bool {
         .is_some_and(|(r, _)| *r == Region::Async)
 }
 
-/// What an attribute says about the code below it.
-fn condition(code: &str, raw: &str) -> Option<Region> {
+/// For every line the attribute that starts there, and its text with the strings: rustfmt
+/// breaks long ones over many lines. Empty for all other lines.
+fn attributes(lines: &[Line], source: &str) -> Vec<(String, String)> {
+    let raw: Vec<&str> = source.split('\n').collect();
+    let of_line = |i: usize| {
+        let mut whole = (String::new(), String::new());
+        if !lines[i].code.trim_start().starts_with('#') {
+            return whole;
+        }
+        for (line, raw) in lines[i..].iter().zip(&raw[i..]).take(60) {
+            whole.0 += line.code.trim();
+            whole.1 += raw;
+            let start = whole.0.find('[').map_or(0, |at| at + 1);
+            if closed(&whole.0[start..]).is_some() {
+                break;
+            }
+        }
+        whole
+    };
+    (0..lines.len()).map(of_line).collect()
+}
+
+/// What an attribute says about the code below it. `in_test` when it is in test code.
+fn condition(code: &str, raw: &str, in_test: bool) -> Option<Region> {
     if !code.trim_start().starts_with('#') {
         return None;
     }
     let is_test = is_test_marker(code) || code.contains("#[bench]");
     for (at, _) in code.match_indices("cfg(") {
         let of = inside(&code[at + 4..]);
-        if holds(of, is_test) == Some(false) {
+        if holds(of, is_test || in_test) == Some(false) {
             return Some(Region::Off);
         }
         let needs_test = of == "test" || of.starts_with("all(test");
@@ -364,18 +387,22 @@ fn condition(code: &str, raw: &str) -> Option<Region> {
     is_test.then_some(Region::Test)
 }
 
-/// The text up to the bracket that closes it.
+/// The text up to the bracket that closes it, or all of it.
 pub fn inside(text: &str) -> &str {
+    closed(text).unwrap_or(text)
+}
+
+fn closed(text: &str) -> Option<&str> {
     let mut depth = 0usize;
     for (at, c) in text.char_indices() {
         match c {
             '(' | '[' | '{' => depth += 1,
-            ')' | ']' | '}' if depth == 0 => return &text[..at],
+            ')' | ']' | '}' if depth == 0 => return Some(&text[..at]),
             ')' | ']' | '}' => depth -= 1,
             _ => {}
         }
     }
-    text
+    None
 }
 
 /// Splits at the commas that are not inside of brackets.
@@ -403,7 +430,7 @@ pub fn holds(condition: &str, in_test: bool) -> Option<bool> {
     let condition = condition.trim();
     let list = |name: &str| {
         let rest = condition.strip_prefix(name)?.trim_start();
-        Some(arguments(inside(rest.strip_prefix('(')?)))
+        Some(arguments(closed(rest.strip_prefix('(')?)?))
     };
     let of = |parts: Vec<&str>, stops: bool| {
         let known: Vec<_> = parts.iter().map(|part| holds(part, in_test)).collect();
@@ -564,5 +591,10 @@ mod tests {
         let source = "#[cfg(any())]\nmod a {\n  x\n}\nfn b() {}\n#[test]\n#[cfg(FALSE)]\nfn c() {}\nfn d() {}";
         assert_eq!(marked(source, |l| l.is_off), [1, 2, 3, 4, 7, 8]);
         assert_eq!(marked("#![cfg(any())]\nx\ny", |l| l.is_off), [1, 2, 3]);
+        // Half of a condition is no condition.
+        let many = "#[cfg(any(\n  unix,\n  windows,\n))]\nfn a() {}\n#[cfg(all(\n  test,\n  unix,\n))]\nfn b() {}";
+        assert_eq!(marked(many, |l| l.is_off), []);
+        assert_eq!(marked(many, |l| l.in_test), [6, 7, 8, 9, 10]);
+        assert_eq!(holds("any(", false), None);
     }
 }

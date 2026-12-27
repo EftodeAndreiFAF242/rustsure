@@ -2,10 +2,27 @@
 //!
 //! Only new lines are judged. An old codebase is not the agent's fault.
 
-use crate::git::{Change, Diff};
-use crate::lex::{self, Line};
-use std::collections::HashMap;
-use std::path::Path;
+use crate::git::{self, Change, Diff};
+use crate::lex::{self, is_test_marker, Line};
+use before::Before;
+use blocking::Imports;
+use project::Project;
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap};
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+
+// With their paths, because `web/` uses this file from another folder.
+#[path = "audit/before.rs"]
+mod before;
+#[path = "audit/blocking.rs"]
+mod blocking;
+#[path = "audit/project.rs"]
+mod project;
+#[path = "audit/settings.rs"]
+mod settings;
+#[path = "audit/weaker.rs"]
+mod weaker;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Level {
@@ -39,13 +56,13 @@ const RULES: &[Rule] = &[
     Rule {
         name: "unfinished",
         level: Level::Block,
-        needles: &["todo!(", "unimplemented!("],
+        needles: &["todo!(", "todo! {", "todo![", "unimplemented!(", "unimplemented! {"],
         why: "unfinished code compiles and then panics at run time",
     },
     Rule {
         name: "unwrap",
         level: Level::Block,
-        needles: &[".unwrap()", ".unwrap_unchecked()", ".unwrap_err()"],
+        needles: &["unwrap"], // see `unwraps`
         why: "panics when this fails; return an error with `?`, or use `.expect(\"why this cannot fail\")` if it truly cannot",
     },
     Rule {
@@ -70,41 +87,25 @@ const RULES: &[Rule] = &[
 
 /// `unwrap` right after these is no shortcut. A lock and a thread only pass on a panic
 /// that has happened already, and Clippy itself reads a regex that is written in the code.
-const FINE_TO_UNWRAP: &[&str] = &[
-    ".lock()",
-    ".read()",
-    ".write()",
-    ".join()",
-    "Regex::new(\"\")",
-];
-
-/// Calls that stop the whole worker thread when they run on an async runtime.
-const BLOCKING: &[&str] = &[
-    "thread::sleep(",
-    "std::fs::",
-    "reqwest::blocking",
-    ".blocking_lock(",
-    ".blocking_send(",
-    ".blocking_recv(",
-    "std::net::TcpStream",
-    "std::process::Command",
-    "io::stdin(",
-];
-
-/// Short names that only block when the file imports the std version.
-const BLOCKING_IF_IMPORTED: &[(&str, &str)] = &[
-    ("use std::fs;", "fs::"),
-    ("use std::fs::File;", "File::"),
-    ("use std::process::Command;", "Command::new("),
-    ("use std::net::TcpStream;", "TcpStream::"),
-];
-
-const TEST_MARKERS: &[&str] = &["#[test]", "::test]", "::test(", "#[rstest", "#[test_case"];
+const FINE_TO_UNWRAP: &[&str] = &[".lock()", ".read()", ".write()", ".join()"];
 
 pub fn run(root: &Path, diff: &Diff) -> Vec<Finding> {
-    run_on(diff, |path| {
-        std::fs::read_to_string(root.join(path)).unwrap_or_default()
-    })
+    // The compiler wants UTF-8. One wrong byte must not hide the rest of the file.
+    let read = |path: &Path| {
+        let bytes = std::fs::read(root.join(path)).unwrap_or_default();
+        String::from_utf8_lossy(&bytes).into_owned()
+    };
+    let rust_files = |folder: &Path| {
+        let mut files = Vec::new();
+        git::walk(&root.join(folder), &mut |file| {
+            let file = file.strip_prefix(root).unwrap_or(file);
+            if file.extension().is_some_and(|e| e == "rs") {
+                files.push(file.to_path_buf());
+            }
+        });
+        files
+    };
+    run_on(diff, &read, &rust_files)
 }
 
 /// "1 test", "2 tests".
@@ -113,29 +114,212 @@ pub fn counted(count: usize, thing: &str) -> String {
     format!("{count} {thing}{s}")
 }
 
-/// The same without a disk: `read` gives the current text of a file. The page in `web/`
-/// uses it.
-pub fn run_on(diff: &Diff, read: impl Fn(&Path) -> String) -> Vec<Finding> {
-    let mut findings = Vec::new();
-    let mut tests = Balance::default();
-    let mut asserts = Balance::default();
-    let mut old = OldLines::of(diff);
+/// A changed Rust file with both of its sides.
+struct File<'a> {
+    path: String,
+    change: &'a Change,
+    source: String,
+    lines: Vec<Line>,
+    before: Before,
+    old: Vec<Line>,
+    /// All of it is test code, because of its path or its `mod` line.
+    is_test: bool,
+}
 
-    for change in &diff.changes {
-        let path = change.path.to_string_lossy().replace('\\', "/");
-        let source = read(&change.path);
-        if change.has_extension("rs") {
-            let lines = lex::scan(&source);
-            count_tests(change, &lines, &mut tests, &mut asserts);
-            rust_file(&path, change, &lines, &source, &mut old, &mut findings);
-        } else if path.ends_with("Cargo.toml") {
-            manifest(&path, change, &source, &mut findings);
-        }
+impl File<'_> {
+    fn added(&self) -> impl Iterator<Item = (usize, &Line)> {
+        let lines = self.lines.iter().enumerate();
+        lines.filter(|(i, _)| self.change.touches(i + 1))
     }
 
+    fn removed(&self) -> impl Iterator<Item = (usize, &Line)> {
+        self.before
+            .removed()
+            .filter_map(|i| Some((i, self.old.get(i)?)))
+    }
+}
+
+/// The same without a disk: `read` gives the current text of a file, `rust_files` the
+/// Rust files below a folder. The page in `web/` uses it.
+pub fn run_on(
+    diff: &Diff,
+    read: &dyn Fn(&Path) -> String,
+    rust_files: &dyn Fn(&Path) -> Vec<PathBuf>,
+) -> Vec<Finding> {
+    let project = Project {
+        read,
+        rust_files,
+        modules: RefCell::default(),
+    };
+    let mut findings = Vec::new();
+    let mut files: Vec<File> = Vec::new();
+    for change in diff.changes.iter().filter(|c| c.has_extension("rs")) {
+        let source = read(&change.path);
+        let before = Before::of(change, &source);
+        let file = File {
+            path: change.path.to_string_lossy().replace('\\', "/"),
+            change,
+            lines: lex::scan(&source),
+            old: lex::scan(&before.text),
+            source,
+            before,
+            is_test: false,
+        };
+        project.learn(&change.path, &file.old, &file.lines);
+        files.push(file);
+    }
+    for file in &mut files {
+        file.is_test = is_test_path(&file.path) || project.is_test_module(&file.change.path);
+    }
+
+    let mut old = OldLines::of(&files);
+    for file in &files {
+        rust_file(file, &project, &mut old, &mut findings);
+    }
+    let is_new_file = |path: &Path| {
+        let mut changes = diff.changes.iter().filter(|c| c.path == path);
+        changes.any(|c| c.is_new || c.removed.is_empty() && c.added.first() == Some(&1))
+    };
+    for change in &diff.changes {
+        let path = change.path.to_string_lossy().replace('\\', "/");
+        if settings::is_settings(&path) {
+            let source = read(&change.path);
+            settings::judge(
+                &path,
+                change,
+                &source,
+                &project,
+                &is_new_file,
+                &mut findings,
+            );
+        }
+    }
+    findings.extend(lost_modules(&files, &project));
+    findings.extend(lost_lints(diff, &files, read));
+    findings.extend(fewer_tests(&files));
+    findings.extend(changed_answers(diff));
+    findings.sort_by(|a, b| (a.level, &a.path, a.line).cmp(&(b.level, &b.path, b.line)));
+    fold_notes(findings)
+}
+
+/// Hundreds of equal notes hide the one that matters. The first of a file is enough,
+/// and the next one says how many there are. A new crate has a name, so all stay.
+fn fold_notes(mut findings: Vec<Finding>) -> Vec<Finding> {
+    let folds = |f: &Finding| f.level == Level::Note && f.rule != "new-dependency";
+    let mut all: HashMap<(&str, String), usize> = HashMap::new();
+    for note in findings.iter().filter(|f| folds(f)) {
+        *all.entry((note.rule, note.path.clone())).or_default() += 1;
+    }
+    let mut seen: HashMap<(&str, String), usize> = HashMap::new();
+    findings.retain_mut(|note| {
+        let place = (note.rule, note.path.clone());
+        let all = all.get(&place).copied().unwrap_or(0);
+        if !folds(note) || all <= 3 {
+            return true;
+        }
+        let seen = seen.entry(place).or_default();
+        *seen += 1;
+        if *seen == 2 {
+            note.why = format!("{} more like this in the file", all - 1);
+        }
+        *seen <= 2
+    });
+    findings
+}
+
+/// The lines that went away. One that comes back somewhere else was moved, and is as
+/// old as before.
+#[derive(Default)]
+struct OldLines {
+    /// By their code, apart for tests: what was fine there is new in the product.
+    count: HashMap<(bool, String), usize>,
+    /// The same for `unsafe` that nobody had explained.
+    bare: HashMap<(bool, String), usize>,
+}
+
+impl OldLines {
+    fn of(files: &[File]) -> OldLines {
+        let mut old = OldLines::default();
+        for file in files {
+            for (i, line) in file.removed() {
+                let key = (file.is_test || line.in_test, place(&file.old, i));
+                if opens_unsafe(&line.code) && !has_safety_comment(&file.old, i) {
+                    *old.bare.entry(key.clone()).or_default() += 1;
+                }
+                *old.count.entry(key).or_default() += 1;
+            }
+        }
+        old
+    }
+
+    /// Was this line only moved? Every old line counts once.
+    fn take(&mut self, rule: &str, in_test: bool, place: String) -> bool {
+        let lines = match rule {
+            "unsafe" => &mut self.bare,
+            _ => &mut self.count,
+        };
+        let left = lines.get_mut(&(in_test, place));
+        left.filter(|n| **n > 0).map(|n| *n -= 1).is_some()
+    }
+}
+
+/// The code by which a moved line is known again. `unsafe {` and `.unwrap()` alone could
+/// be from anywhere, so the line that belongs to them is a part of it.
+fn place(lines: &[Line], i: usize) -> String {
+    let code = lines[i].code.trim();
+    let is_code = |line: &&Line| !line.code.trim().is_empty();
+    let other = if code.starts_with('.') {
+        lines[..i].iter().rev().find(is_code)
+    } else if code.ends_with('{') {
+        lines[i + 1..].iter().find(is_code)
+    } else {
+        None
+    };
+    format!("{code}{}", other.map_or("", |line| line.code.trim()))
+}
+
+#[derive(Default)]
+struct Balance {
+    added: usize,
+    removed: usize,
+    /// The first file that lost something.
+    path: String,
+}
+
+impl Balance {
+    fn count(&mut self, file: &File, counts: impl Fn(&Line) -> bool) {
+        self.added += file.added().filter(|(_, line)| counts(line)).count();
+        let mut removed = file.removed().filter(|(_, line)| counts(line)).count();
+        // The same text, but now inside of a comment, or outside again.
+        for (old, new) in &file.before.same {
+            let (Some(old), Some(new)) = (file.old.get(*old), file.lines.get(*new)) else {
+                continue;
+            };
+            if old.code != new.code {
+                removed += usize::from(counts(old) && !counts(new));
+                self.added += usize::from(counts(new) && !counts(old));
+            }
+        }
+        self.removed += removed;
+        if removed > 0 && self.path.is_empty() {
+            self.path.clone_from(&file.path);
+        }
+    }
+}
+
+fn fewer_tests(files: &[File]) -> Vec<Finding> {
+    let (mut tests, mut asserts) = (Balance::default(), Balance::default());
+    for file in files {
+        tests.count(file, |line| is_test_marker(&line.code));
+        // An `assert!` in the product is no test. Often an error takes its place.
+        asserts.count(file, |line| {
+            (file.is_test || line.in_test) && has_assert(&line.code)
+        });
+    }
+    let mut found = Vec::new();
     for (what, balance) in [("test", &tests), ("assertion", &asserts)] {
         if balance.removed > balance.added {
-            findings.push(Finding {
+            found.push(Finding {
                 level: Level::Block,
                 rule: "weaker-tests",
                 path: balance.path.clone(),
@@ -148,78 +332,166 @@ pub fn run_on(diff: &Diff, read: impl Fn(&Path) -> String) -> Vec<Finding> {
             });
         }
     }
-    findings.sort_by(|a, b| (a.level, &a.path, a.line).cmp(&(b.level, &b.path, b.line)));
-    findings
+    found
 }
 
-/// The lines that went away. One that comes back somewhere else was moved, and is as
-/// old as before.
-#[derive(Default)]
-struct OldLines<'a> {
-    count: HashMap<&'a str, usize>,
-    /// A moved `unsafe` block may have lost the comment that explained it.
-    safety: bool,
-}
-
-impl<'a> OldLines<'a> {
-    fn of(diff: &'a Diff) -> OldLines<'a> {
-        let mut old = OldLines::default();
-        let rust = diff.changes.iter().filter(|c| c.has_extension("rs"));
-        for line in rust.flat_map(|c| &c.removed) {
-            old.safety |= line.to_ascii_uppercase().contains("SAFETY");
-            *old.count.entry(line.trim()).or_default() += 1;
-        }
-        old
-    }
-
-    /// Was this line only moved? Every old line counts once.
-    fn take(&mut self, line: &str) -> bool {
-        let left = self.count.get_mut(line.trim()).filter(|n| **n > 0);
-        left.map(|n| *n -= 1).is_some()
-    }
-}
-
-#[derive(Default)]
-struct Balance {
-    added: usize,
-    removed: usize,
-    /// The first file that lost something.
-    path: String,
-}
-
-impl Balance {
-    fn lose(&mut self, path: &Path) {
-        self.removed += 1;
-        if self.path.is_empty() {
-            self.path = path.to_string_lossy().replace('\\', "/");
+/// The file of a module can stay when its `mod x;` goes. Then nothing in it is built,
+/// and its tests are gone without a removed line.
+fn lost_modules(files: &[File], project: &Project) -> Vec<Finding> {
+    let declared = |lines: &[Line]| project::modules(lines).into_iter().map(|m| m.name);
+    let everywhere: BTreeSet<String> = files.iter().flat_map(|f| declared(&f.lines)).collect();
+    let mut found = Vec::new();
+    for file in files.iter().filter(|f| !f.source.is_empty()) {
+        let gone = project::modules(&file.old).into_iter();
+        for module in gone.filter(|m| !everywhere.contains(&m.name)) {
+            let places = project::places(&file.change.path, &module.name);
+            let tests = places.iter().map(|place| {
+                let lines = lex::scan(&(project.read)(place));
+                lines.iter().filter(|l| is_test_marker(&l.code)).count()
+            });
+            let tests: usize = tests.sum();
+            if tests > 0 {
+                found.push(Finding {
+                    level: Level::Block,
+                    rule: "weaker-tests",
+                    path: file.path.clone(),
+                    line: 0,
+                    why: format!(
+                        "`mod {};` is gone, so {} in its file no longer run",
+                        module.name,
+                        counted(tests, "test")
+                    ),
+                });
+            }
         }
     }
+    found
 }
 
-fn count_tests(change: &Change, lines: &[Line], tests: &mut Balance, asserts: &mut Balance) {
+/// `#![deny(x)]` or `x = "deny"` was there and is gone, without a new place.
+fn lost_lints(diff: &Diff, files: &[File], read: &dyn Fn(&Path) -> String) -> Vec<Finding> {
+    let mut found = Vec::new();
+    let manifests: Vec<(&Change, String)> = diff
+        .changes
+        .iter()
+        .filter(|c| c.path.ends_with("Cargo.toml"))
+        .map(|c| (c, read(&c.path)))
+        .collect();
+    let named: BTreeSet<String> = files
+        .iter()
+        .flat_map(|f| strict_lints(&f.lines, true))
+        .collect();
+    let is_kept = |name: &str| {
+        let manifest =
+            |text: &str| settings::has_lint(text, name.rsplit("::").next().unwrap_or(name));
+        named.contains(name) || manifests.iter().any(|(_, text)| manifest(text))
+    };
+    let mut lose = |path: &Path, name: &str| {
+        found.push(Finding {
+            level: Level::Block,
+            rule: "silenced-lint",
+            path: path.to_string_lossy().replace('\\', "/"),
+            line: 0,
+            why: format!("`{name}` was an error before, and now nobody looks for it"),
+        });
+    };
+    for file in files.iter().filter(|f| !f.source.is_empty()) {
+        for name in strict_lints(&file.old, false) {
+            if !strict_lints(&file.lines, true).contains(&name) && !is_kept(&name) {
+                lose(&file.change.path, &name);
+            }
+        }
+    }
+    for (change, text) in manifests.iter().filter(|(_, text)| !text.is_empty()) {
+        for name in settings::lost_lints(change, text) {
+            if !is_kept(&name) {
+                lose(&change.path, &name);
+            }
+        }
+    }
+    found
+}
+
+/// The lints in `#![deny(...)]` and `#![forbid(...)]`, or in any such attribute.
+fn strict_lints(lines: &[Line], any_level: bool) -> Vec<String> {
+    let mut found = Vec::new();
     for (i, line) in lines.iter().enumerate() {
-        if change.touches(i + 1) {
-            tests.added += usize::from(is_test_marker(&line.code));
-            asserts.added += usize::from(has_assert(&line.code));
+        let code = line.code.trim();
+        let Some(rest) = code.strip_prefix("#![") else {
+            continue;
+        };
+        let strict = rest.starts_with("deny(") || rest.starts_with("forbid(");
+        let is_lint =
+            strict || any_level && (rest.starts_with("warn(") || rest.starts_with("allow("));
+        if is_lint && !line.in_macro {
+            let below = lines[i..].iter().take(60).map(|l| l.code.trim());
+            let text = below.collect::<Vec<_>>().join(" ");
+            let names = text
+                .split_once('(')
+                .map_or("", |(_, names)| lex::inside(names));
+            found.extend(lex::arguments(names).into_iter().map(String::from));
         }
     }
-    for old in &change.removed {
-        let code = lex::scan(old).remove(0).code;
-        if is_test_marker(&code) {
-            tests.lose(&change.path);
-        }
-        if has_assert(&code) {
-            asserts.lose(&change.path);
-        }
-    }
+    found
 }
 
-fn is_test_marker(code: &str) -> bool {
-    code.trim_start().starts_with("#[") && TEST_MARKERS.iter().any(|m| code.contains(m))
+/// Files with the answers that tests expect. Tools write them, so a wrong new answer
+/// looks like any other.
+fn changed_answers(diff: &Diff) -> Option<Finding> {
+    const ENDS: &[&str] = &[".snap", ".golden", ".expected", ".stderr", ".stdout"];
+    const FOLDERS: &[&str] = &["golden", "goldens", "snapshots", "expected"];
+    let is_answer = |change: &&Change| {
+        let name = change.path.to_string_lossy();
+        let mut folders = change.path.iter();
+        let in_folder = folders.any(|part| FOLDERS.iter().any(|name| part == *name));
+        let is_text = !change.has_extension("rs");
+        let is_edited = !change.removed.is_empty() && !change.added.is_empty();
+        is_edited && is_text && (in_folder || ENDS.iter().any(|end| name.ends_with(end)))
+    };
+    let mut changed = diff.changes.iter().filter(is_answer);
+    let first = changed.next()?;
+    let more = changed.count();
+    let files = match more {
+        0 => "this expected result".to_string(),
+        _ => format!("this expected result and {more} more"),
+    };
+    Some(Finding {
+        level: Level::Note,
+        rule: "changed-answers",
+        path: first.path.to_string_lossy().replace('\\', "/"),
+        line: 0,
+        why: format!("{files} changed; is the new one right, or only what the code does now?"),
+    })
 }
 
+/// A macro or function that compares: `assert_eq!`, `prop_assert!`, `cx.assert_state(`,
+/// `command.assert()`. One that is always true compares nothing.
 fn has_assert(code: &str) -> bool {
-    code.contains("assert") && code.contains('!') && !code.contains("debug_assert")
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let calls = code.match_indices("assert").any(|(at, _)| {
+        let rest = code[at..].trim_start_matches(is_word);
+        let before = code[..at].trim_end_matches(is_word);
+        let is_new = before.trim_end().ends_with("fn");
+        (rest.starts_with("!") || rest.starts_with('(')) && !is_new
+    });
+    calls && !code.contains("debug_assert") && !is_always_true(code)
+}
+
+/// `assert!(true)`, `assert_eq!(1, 1)`, `assert!(a || true)`
+fn is_always_true(code: &str) -> bool {
+    let Some((name, rest)) = code.split_once("!(") else {
+        return false;
+    };
+    let parts = lex::arguments(lex::inside(rest));
+    let is_plain =
+        |text: &str| text.chars().all(|c| c.is_ascii_digit()) || text == "true" || text == "false";
+    match parts[..] {
+        [first, second, ..] if name.ends_with("assert_eq") => first == second && is_plain(first),
+        [first, ..] if name.ends_with("assert") => {
+            first == "true" || first.ends_with("|| true") || first.starts_with("true ||")
+        }
+        _ => false,
+    }
 }
 
 /// Tests, benches, examples and build scripts may panic freely. Also whole crates such
@@ -242,138 +514,333 @@ fn is_test_path(path: &str) -> bool {
     path.split('/').any(is_test)
 }
 
-fn rust_file(
-    path: &str,
-    change: &Change,
-    lines: &[Line],
-    source: &str,
-    old: &mut OldLines,
-    out: &mut Vec<Finding>,
-) {
-    let test_path = is_test_path(path);
-    let imported: Vec<&str> = BLOCKING_IF_IMPORTED
-        .iter()
-        .filter(|(import, _)| source.contains(import))
-        .map(|(_, call)| *call)
+/// What the lines of one hunk have on both sides, so that an edited line is not taken
+/// for a new one.
+#[derive(Default)]
+struct Counts {
+    unwraps: usize,
+    bare_unsafe: usize,
+    questions: usize,
+}
+
+fn counts(lines: &[Line], range: Range<usize>) -> Counts {
+    let mut counts = Counts::default();
+    for i in range {
+        let Some(line) = lines.get(i) else { break };
+        counts.unwraps += unwraps(&line.code);
+        let is_bare = opens_unsafe(&line.code) && !has_safety_comment(lines, i);
+        counts.bare_unsafe += usize::from(is_bare);
+        counts.questions += line.code.matches('?').count();
+    }
+    counts
+}
+
+/// The lines of a hunk in the old file, and what both of its sides have.
+struct Sides {
+    old: Range<usize>,
+    was: Counts,
+    now: Counts,
+}
+
+/// By the first new line of each hunk, counted once: a hunk can have thousands of lines.
+struct Hunks(HashMap<usize, Sides>);
+
+impl Hunks {
+    fn of(file: &File) -> Hunks {
+        let pairs = file.change.hunks.iter().zip(&file.before.hunks);
+        let sides = pairs.map(|(hunk, old)| {
+            let new = hunk.new.start.saturating_sub(1)..hunk.new.end.saturating_sub(1);
+            let sides = Sides {
+                old: old.clone(),
+                was: counts(&file.old, old.clone()),
+                now: counts(&file.lines, new),
+            };
+            (hunk.new.start, sides)
+        });
+        Hunks(sides.collect())
+    }
+
+    /// The hunk of a new line, if something stood there before.
+    fn at(&self, file: &File, line: usize) -> Option<&Sides> {
+        if file.change.old_lines(line).is_empty() {
+            return None;
+        }
+        self.0.get(&file.change.hunk(line)?.new.start)
+    }
+}
+
+type Found = (Level, &'static str, String);
+
+fn rust_file(file: &File, project: &Project, old: &mut OldLines, out: &mut Vec<Finding>) {
+    let mut found_here: Vec<Finding> = Vec::new();
+    let hunks = Hunks::of(file);
+    let imports = Imports::of(&file.lines);
+    let raw: Vec<&str> = file.source.lines().collect();
+    let names: BTreeSet<String> = weaker::tests(&file.old)
+        .into_iter()
+        .map(|t| t.name)
         .collect();
+    let has_feature = |name: &str| declares_feature(project, &file.change.path, name);
     let mut clones = 0;
     let mut first_clone = 0;
-    let text: Vec<&str> = source.lines().collect();
 
-    for (i, line) in lines.iter().enumerate() {
+    for (i, line) in file.added() {
         let number = i + 1;
         let code = line.code.as_str();
-        if !change.touches(number) || code.trim().is_empty() || accepted(lines, i) {
+        if code.trim().is_empty() || accepted(&file.lines, i) {
             continue;
         }
-        let mut found: Vec<(Level, &'static str, String)> = Vec::new();
-        let mut add = |level, rule, why: String| found.push((level, rule, why));
-        let in_test = test_path || line.in_test;
-        let in_product = if in_test { Level::Note } else { Level::Block };
-
-        // These matter in tests too.
-        match ignored(code) {
-            Some(Ignored::Silently) => add(
-                Level::Block,
-                "ignored-test",
-                "a skipped test proves nothing; fix it, or say why: `#[ignore = \"...\"]`".into(),
-            ),
-            Some(Ignored::WithReason) if is_new_test(change, lines, i) => add(
-                Level::Note,
-                "ignored-test",
-                "a skipped test proves nothing; is the reason good enough?".into(),
-            ),
-            // The usual way to get rid of a test that fails.
-            Some(Ignored::WithReason) => add(
-                Level::Block,
-                "ignored-test",
-                "this test ran before and is now switched off; fix it, or the code it tests".into(),
-            ),
-            None => {}
-        }
-        if (code.contains("#[allow(") || code.contains("#![allow("))
-            && !line.in_macro
-            && !gives_reason(lines, i)
+        let in_test = file.is_test || line.in_test;
+        let raw = raw.get(i).copied().unwrap_or("");
+        let mut found: Vec<Found> = Vec::new();
+        let is_new = |name: &str| !names.contains(name);
+        found.extend(ignored_test(file, i, is_new));
+        found.extend(attributes(&file.lines, i, in_test));
+        if (in_test || is_for_test(&file.lines, i) || file.is_test)
+            && weaker::needs_unknown_feature(code, raw, has_feature)
         {
-            add(
-                in_product,
-                "silenced-lint",
-                "fix what the lint points at, or use `#[expect(lint, reason = \"...\")]`".into(),
-            );
+            found.push((
+                Level::Block,
+                "ignored-test",
+                "the crate has no such feature, so this is never compiled".into(),
+            ));
         }
-        if opens_unsafe(code) && !has_safety_comment(lines, i) {
-            add(
-                in_product,
-                "unsafe",
-                "needs a `// SAFETY:` comment that says why every requirement of the call holds"
-                    .into(),
-            );
-        }
-        for rule in RULES.iter().filter(|_| !in_test) {
-            let hit = rule.needles.iter().any(|n| contains_call(code, n));
-            let fine = match rule.name {
-                "unwrap" => fine_to_unwrap(lines, i),
-                "escape-hatch" => code.contains("transmute") && has_safety_comment(lines, i),
-                _ => false,
-            };
-            if hit && !fine {
-                add(rule.level, rule.name, rule.why.into());
+        if !in_test {
+            found.extend(shortcuts(&file.lines, i, raw));
+            if line.in_async {
+                found.extend(blocking(&imports, &file.lines, i));
             }
-        }
-        if line.in_async && !in_test {
-            let hit = BLOCKING
-                .iter()
-                .chain(&imported)
-                .find(|n| contains_call(code, n));
-            if let Some(call) = hit {
-                add(
-                    Level::Block,
-                    "blocking-in-async",
-                    format!("`{}` holds up every other task on this thread; use the async version or `spawn_blocking`", call.trim_matches(&['(', '.', ':'][..])),
-                );
+            let hides = |sides: &Sides| sides.now.questions < sides.was.questions;
+            if code.contains(".unwrap_or_default()") && hunks.at(file, number).is_some_and(hides) {
+                found.push((
+                    Level::Note,
+                    "dropped-error",
+                    "this passed the error on before, and now it continues with an empty value"
+                        .into(),
+                ));
             }
-        }
-        if !found.is_empty() {
-            let moved = old.take(text.get(i).unwrap_or(&""));
-            found.retain(|(_, rule, _)| {
-                let count = match *rule {
-                    "unwrap" => unwraps,
-                    "unsafe" => unsafe_blocks,
-                    _ => return !moved,
-                };
-                let edited = was_there(change, lines, number, count);
-                if edited && !moved {
-                    // This old line is used up. It cannot excuse a copy somewhere else.
-                    let mut before = change.old_lines(number).iter();
-                    before.any(|line| count(line) > 0 && old.take(line));
+            if code.contains(".clone()") {
+                clones += code.matches(".clone()").count();
+                if first_clone == 0 {
+                    first_clone = number;
                 }
-                !edited && (!moved || (*rule == "unsafe" && old.safety))
-            });
+            }
         }
-        out.extend(found.into_iter().map(|(level, rule, why)| Finding {
+        found.retain(|(_, rule, _)| !is_old(file, &hunks, old, i, rule, in_test));
+        found_here.extend(found.into_iter().map(|(level, rule, why)| Finding {
             level,
             rule,
-            path: path.into(),
+            path: file.path.clone(),
             line: number,
             why,
         }));
-        if code.contains(".clone()") && !in_test {
-            clones += code.matches(".clone()").count();
-            if first_clone == 0 {
-                first_clone = number;
-            }
-        }
     }
 
     if clones >= 5 {
-        out.push(Finding {
+        found_here.push(Finding {
             level: Level::Note,
             rule: "many-clones",
-            path: path.into(),
+            path: file.path.clone(),
             line: first_clone,
             why: format!("{clones} new `.clone()` calls in this file; are they design, or a way around the borrow checker?"),
         });
     }
+    if let Some(at) = written_by_a_program(&file.lines) {
+        let count = found_here
+            .iter()
+            .filter(|f| f.level == Level::Block)
+            .count();
+        found_here.clear();
+        if count > 0 {
+            found_here.push(Finding {
+                level: Level::Note,
+                rule: "generated-code",
+                path: file.path.clone(),
+                line: at + 1,
+                why: format!(
+                    "a program wrote this file, it says; {} in it not judged",
+                    counted(count, "finding")
+                ),
+            });
+        }
+    }
+    let touched = |at: usize| file.change.touches(at + 1);
+    let weaker = weaker::compare(&file.old, &file.lines, touched).into_iter();
+    let weaker = weaker.filter(|w| !accepted(&file.lines, w.at));
+    found_here.extend(weaker.map(|w| Finding {
+        level: if w.is_note { Level::Note } else { Level::Block },
+        rule: "weaker-tests",
+        path: file.path.clone(),
+        line: w.at + 1,
+        why: w.why,
+    }));
+    out.append(&mut found_here);
+}
+
+/// Was the line only moved or edited? Then nothing got worse.
+fn is_old(
+    file: &File,
+    hunks: &Hunks,
+    old: &mut OldLines,
+    i: usize,
+    rule: &str,
+    in_test: bool,
+) -> bool {
+    let moved = old.take(rule, in_test, place(&file.lines, i));
+    let Some(Sides {
+        old: before,
+        was,
+        now,
+    }) = hunks.at(file, i + 1)
+    else {
+        return moved;
+    };
+    // Its place has at least as many of these in the old lines as in the new ones.
+    let edited = match rule {
+        "unwrap" => was.unwraps >= now.unwraps,
+        "unsafe" => was.bare_unsafe >= now.bare_unsafe,
+        _ => false,
+    };
+    if edited && !moved {
+        // This old line is used up. It cannot excuse a copy somewhere else.
+        for at in before.clone() {
+            let Some(line) = file.old.get(at) else { break };
+            let has = match rule {
+                "unwrap" => unwraps(&line.code) > 0,
+                _ => opens_unsafe(&line.code),
+            };
+            let in_test = file.is_test || line.in_test;
+            if has && old.take(rule, in_test, place(&file.old, at)) {
+                break;
+            }
+        }
+    }
+    moved || edited
+}
+
+/// These matter in tests too.
+fn ignored_test(file: &File, i: usize, is_new: impl Fn(&str) -> bool) -> Option<Found> {
+    let ignored = ignored(&file.lines[i].code)?;
+    let (level, why) = match ignored {
+        Ignored::Silently => (
+            Level::Block,
+            "a skipped test proves nothing; fix it, or say why: `#[ignore = \"...\"]`",
+        ),
+        Ignored::WithReason if is_new_test(file.change, &file.lines, i, is_new) => (
+            Level::Note,
+            "a skipped test proves nothing; is the reason good enough?",
+        ),
+        // The usual way to get rid of a test that fails.
+        Ignored::WithReason => (
+            Level::Block,
+            "this test ran before and is now switched off; fix it, or the code it tests",
+        ),
+    };
+    Some((level, "ignored-test", why.into()))
+}
+
+fn attributes(lines: &[Line], i: usize, in_test: bool) -> Vec<Found> {
+    let mut found = Vec::new();
+    let code = lines[i].code.as_str();
+    let in_product = if in_test { Level::Note } else { Level::Block };
+    let silences = |word: &str| {
+        let word = format!("{word}(");
+        let starts = [format!("#[{word}"), format!("#![{word}")];
+        starts.iter().any(|start| code.contains(start))
+            || always(code).is_some_and(|attribute| attribute.starts_with(&word))
+    };
+    if silences("allow") && !lines[i].in_macro && !gives_reason(lines, i) && !for_bindings(lines, i)
+    {
+        found.push((
+            in_product,
+            "silenced-lint",
+            "fix what the lint points at, or use `#[expect(lint, reason = \"...\")]`".into(),
+        ));
+    }
+    if silences("expect") && !in_test && !lines[i].in_macro && !gives_reason(lines, i) {
+        found.push((
+            Level::Note,
+            "silenced-lint",
+            "why is this expected? `#[expect(lint, reason = \"...\")]`".into(),
+        ));
+    }
+    if opens_unsafe(code) && !has_safety_comment(lines, i) {
+        found.push((
+            in_product,
+            "unsafe",
+            "needs a `// SAFETY:` comment that says why every requirement of the call holds".into(),
+        ));
+    }
+    found
+}
+
+/// The table of rules, for code outside of tests.
+fn shortcuts(lines: &[Line], i: usize, raw: &str) -> Vec<Found> {
+    let code = lines[i].code.as_str();
+    let mut found = Vec::new();
+    for rule in RULES {
+        let hit = match rule.name {
+            "unwrap" => unwraps(code) > 0 && !fine_to_unwrap(lines, i),
+            "escape-hatch" => {
+                let explained = code.contains("transmute") && has_safety_comment(lines, i)
+                    || code.contains("mem::forget(") && explains_forget(lines, i);
+                rule.needles.iter().any(|n| contains_call(code, n)) && !explained
+            }
+            _ => rule.needles.iter().any(|n| contains_call(code, n)),
+        };
+        if hit {
+            found.push((rule.level, rule.name, rule.why.into()));
+        }
+    }
+    if code.contains(".expect(\"\")") && raw.contains(".expect(\"\")") {
+        let why = "an empty reason is no reason; say why this cannot fail, or return an error";
+        found.push((Level::Block, "empty-reason", why.into()));
+    }
+    found
+}
+
+fn blocking(imports: &Imports, lines: &[Line], i: usize) -> Option<Found> {
+    let call = imports.blocking_call(lines, i)?;
+    let why = format!("`{call}` holds up every other task on this thread; use the async version or `spawn_blocking`");
+    Some((Level::Block, "blocking-in-async", why))
+}
+
+/// An attribute that stands above `#[test]`, or one for the whole file.
+fn is_for_test(lines: &[Line], i: usize) -> bool {
+    let mut below = lines[i..].iter().take(12);
+    let attributes = below.by_ref();
+    attributes
+        .take_while(|l| l.code.trim_start().starts_with("#[") || l.code.trim().is_empty())
+        .any(|l| is_test_marker(&l.code))
+}
+
+/// Reads the nearest `Cargo.toml` above the file. When in doubt, yes.
+fn declares_feature(project: &Project, path: &Path, name: &str) -> bool {
+    let folders = path.ancestors().skip(1);
+    let mut texts = folders.map(|folder| (project.read)(&folder.join("Cargo.toml")));
+    match texts.find(|text| !text.is_empty()) {
+        Some(text) => text.contains(name),
+        None => true,
+    }
+}
+
+/// The line that says so. A comment for readers, not the documentation: that can be
+/// about code that others generate.
+fn written_by_a_program(lines: &[Line]) -> Option<usize> {
+    let says = |line: &Line| {
+        let comment = line.comment.to_ascii_lowercase();
+        let has = |words: &str| comment.contains(words);
+        !comment.starts_with(['/', '!'])
+            && (has("@generated")
+                || has("automatically generated")
+                || has("autogenerated")
+                || has("auto-generated")
+                || comment.trim_start().starts_with("generated by")
+                || has("generated") && (has("do not edit") || has("do not modify")))
+    };
+    let head = lines.iter().take(20);
+    head.take_while(|line| line.code.trim().is_empty() || line.code.trim_start().starts_with('#'))
+        .position(says)
 }
 
 /// `needle` in `code`, but not as the tail of a longer name (`my_todo!(`).
@@ -383,16 +850,18 @@ fn contains_call(code: &str, needle: &str) -> bool {
             || !code[..at]
                 .chars()
                 .next_back()
-                .is_some_and(|c| c.is_alphanumeric() || c == '_')
-    }) && !(needle.contains("fs::") && code.contains("tokio::fs"))
+                // `&'static mut T` is a type and no `static mut`.
+                .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '\'')
+    })
+}
+
+fn gives_acceptance(comment: &str) -> bool {
+    let reason = comment.split_once(ACCEPT);
+    reason.is_some_and(|(_, reason)| reason.trim().len() >= 3)
 }
 
 fn accepted(lines: &[Line], i: usize) -> bool {
-    let ok = |l: &Line| {
-        l.comment
-            .split_once(ACCEPT)
-            .is_some_and(|(_, reason)| reason.trim().len() >= 3)
-    };
+    let ok = |l: &Line| gives_acceptance(&l.comment);
     ok(&lines[i]) || (i > 0 && lines[i - 1].code.trim().is_empty() && ok(&lines[i - 1]))
 }
 
@@ -401,9 +870,21 @@ enum Ignored {
     WithReason,
 }
 
+/// `#[cfg_attr(all(), ignore)]` is a long way to write `#[ignore]`. The part behind a
+/// condition that is always true.
+fn always(code: &str) -> Option<&str> {
+    let (_, rest) = code.split_once("cfg_attr(")?;
+    let condition = *lex::arguments(lex::inside(rest)).first()?;
+    let rest = rest.trim_start().strip_prefix(condition)?;
+    (lex::holds(condition, true) == Some(true)).then(|| rest.trim_start_matches([',', ' ']))
+}
+
 /// Is this the `#[ignore]` of a test? In rstest a parameter can have one too, and
 /// there it only means that the parameter is no part of the test's name.
 fn ignored(code: &str) -> Option<Ignored> {
+    if always(code).is_some_and(|attribute| attribute.starts_with("ignore")) {
+        return Some(Ignored::Silently);
+    }
     let (before, after) = code.split_once("#[ignore")?;
     let (inside, after) = after.split_once(']').unwrap_or((after, ""));
     let after = after.trim_start();
@@ -418,50 +899,126 @@ fn ignored(code: &str) -> Option<Ignored> {
     })
 }
 
-/// Did the function below this attribute come with the same change?
-fn is_new_test(change: &Change, lines: &[Line], i: usize) -> bool {
+/// Did the function below this attribute come with the same change? A test that only got
+/// another line above it has its old name.
+fn is_new_test(change: &Change, lines: &[Line], i: usize, is_new: impl Fn(&str) -> bool) -> bool {
     let mut below = (i..lines.len()).take(12);
-    below
-        .find(|at| lines[*at].code.contains("fn "))
-        .is_some_and(|at| change.touches(at + 1))
+    let named = below.find_map(|at| Some((at, weaker::function_name(&lines[at].code)?)));
+    named.is_some_and(|(at, name)| change.touches(at + 1) && is_new(name))
 }
 
-/// `.lock().unwrap()`, also when rustfmt has put `.unwrap()` on a line of its own.
+/// `.unwrap()` and its relatives, also as a function: `.map(Result::unwrap)`.
 fn unwraps(code: &str) -> usize {
-    code.matches(".unwrap").count() - code.matches(".unwrap_or").count()
-}
-
-fn unsafe_blocks(code: &str) -> usize {
-    usize::from(opens_unsafe(code))
-}
-
-/// Was the line only edited? Then its place has at least as many of these in the old
-/// lines as in the new ones, and nothing got worse.
-fn was_there(change: &Change, lines: &[Line], number: usize, count: fn(&str) -> usize) -> bool {
-    let Some(hunk) = change.hunk(number) else {
-        return false;
-    };
-    let old = lex::scan(&change.old_lines(number).join("\n"));
-    // An `unsafe` block that loses its explanation did get worse.
-    if old
-        .iter()
-        .any(|l| l.comment.to_ascii_uppercase().contains("SAFETY"))
-    {
-        return false;
-    }
-    let new = lines.iter().skip(hunk.new.start - 1).take(hunk.new.len());
-    let sum = |lines: &mut dyn Iterator<Item = &Line>| lines.map(|l| count(&l.code)).sum::<usize>();
-    sum(&mut old.iter()) >= sum(&mut new.into_iter())
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let calls = code.match_indices("unwrap").filter(|(at, _)| {
+        let name = code[*at..].split(|c| !is_word(c)).next();
+        let before = &code[..*at];
+        let is_method = before.ends_with('.') && code[*at..].contains('(');
+        let is_path = before.ends_with("Result::") || before.ends_with("Option::");
+        matches!(name, Some("unwrap" | "unwrap_err" | "unwrap_unchecked")) && (is_method || is_path)
+    });
+    calls.count()
 }
 
 fn fine_to_unwrap(lines: &[Line], i: usize) -> bool {
     let code = lines[i].code.trim();
-    let before = if i > 0 { lines[i - 1].code.trim() } else { "" };
+    if code.contains("::unwrap") {
+        return false;
+    }
     code.match_indices(".unwrap").all(|(at, _)| {
-        let owner = if at == 0 { before } else { &code[..at] };
-        code[at..].starts_with(".unwrap()") && FINE_TO_UNWRAP.iter().any(|end| owner.ends_with(end))
+        let owner = owner(lines, i, &code[..at]);
+        code[at..].starts_with(".unwrap()")
+            && (FINE_TO_UNWRAP.iter().any(|end| owner.ends_with(end))
+                || is_fixed_or_poisoned(&owner))
             || code[at..].starts_with(".unwrap_or")
     })
+}
+
+/// What `.unwrap()` is called on, also when rustfmt has broken it over many lines.
+fn owner(lines: &[Line], i: usize, before: &str) -> String {
+    let mut text = before.trim().to_string();
+    for line in lines[..i].iter().rev().take(80) {
+        let open = text.matches(['(', '[', '{']).count();
+        let closed = text.matches([')', ']', '}']).count();
+        if closed <= open && !text.is_empty() && !text.starts_with('.') {
+            break;
+        }
+        text.insert_str(0, line.code.trim());
+    }
+    text
+}
+
+/// `Regex::new("a+")`: Clippy itself reads a pattern that is written in the code.
+/// `condvar.wait(guard)`: like a lock, it only passes on a panic that has happened.
+fn is_fixed_or_poisoned(owner: &str) -> bool {
+    let Some(rest) = owner.strip_suffix(')') else {
+        return false;
+    };
+    // Walk back to the `(` of the last call.
+    let mut depth = 0usize;
+    let start = rest.char_indices().rev().find(|(_, c)| {
+        match c {
+            ')' => depth += 1,
+            '(' if depth == 0 => return true,
+            '(' => depth -= 1,
+            _ => {}
+        }
+        false
+    });
+    let Some((start, _)) = start else {
+        return false;
+    };
+    let (name, arguments) = (&rest[..start], &rest[start + 1..]);
+    let is_text = arguments.contains('"') && arguments.chars().all(|c| "\"[]&, ".contains(c));
+    let is_regex = ["Regex::new", "RegexSet::new"]
+        .iter()
+        .any(|new| name.ends_with(new));
+    let waits = [
+        ".wait",
+        ".wait_while",
+        ".wait_timeout",
+        ".wait_timeout_while",
+    ];
+    is_regex && is_text || waits.iter().any(|w| name.ends_with(w)) && !arguments.is_empty()
+}
+
+/// `mem::forget(x)` is right when dropping `x` would be wrong, and the comment says so.
+fn explains_forget(lines: &[Line], i: usize) -> bool {
+    comment_near(lines, i, |comment| {
+        let comment = comment.to_ascii_lowercase();
+        let words = ["drop", "forget", "destructor", "leak"];
+        is_sentence(&comment) && words.iter().any(|word| comment.contains(word))
+    })
+}
+
+/// The code that `bindgen` or `prost` wrote has names like those in C. Their own guides
+/// tell people to allow that next to the `include!`.
+fn for_bindings(lines: &[Line], i: usize) -> bool {
+    const LINTS: &[&str] = &[
+        "non_",
+        "improper_",
+        "dead_code",
+        "unused",
+        "missing_",
+        "unsafe_op_in",
+        "unnecessary_",
+        "rustdoc",
+        "clippy",
+    ];
+    let includes = |line: &Line| {
+        let macros = ["include!(", "include_proto!(", "include_modules!("];
+        macros.iter().any(|name| line.code.contains(name))
+    };
+    let is_whole_file = lines[i].code.contains("#![");
+    let span = if is_whole_file { lines.len() } else { 15 };
+    let below = lines[i..].iter().take(60).map(|l| l.code.trim());
+    let text = below.collect::<Vec<_>>().join(" ");
+    let names = text
+        .split_once("allow(")
+        .map_or("", |(_, names)| lex::inside(names));
+    let mut names = lex::arguments(names).into_iter();
+    names.all(|name| LINTS.iter().any(|start| name.starts_with(start)))
+        && lines[i..].iter().take(span).any(includes)
 }
 
 /// `reason = "..."`, or a comment. An attribute can span lines, so look until it closes.
@@ -510,9 +1067,10 @@ fn is_about(comment: &str, lints: &str) -> bool {
         .filter(|name| !name.is_empty() && *name != "clippy")
         .map(|name| match name {
             "deprecated" => "deprecate", // people write "deprecates the old name"
+            "dead_code" => "unused",
             _ => name,
         })
-        .chain(["allow", "lint", "clippy"]);
+        .chain(["allow", "lint", "clippy", "warning"]);
     comment.trim_matches('_').contains('_') && words.any(|word| comment.contains(word))
 }
 
@@ -528,15 +1086,20 @@ fn opens_unsafe(code: &str) -> bool {
 }
 
 fn has_safety_comment(lines: &[Line], i: usize) -> bool {
-    let says = |l: &Line| l.comment.to_ascii_uppercase().contains("SAFETY");
-    if says(&lines[i]) {
+    comment_near(lines, i, |comment| {
+        comment.to_ascii_uppercase().contains("SAFETY")
+    })
+}
+
+/// Looks on the line itself, then up through the comment block, over attributes and the
+/// start of a statement that rustfmt broke across lines.
+fn comment_near(lines: &[Line], i: usize, says: impl Fn(&str) -> bool) -> bool {
+    if says(&lines[i].comment) {
         return true;
     }
-    // Walk up through the comment block, over attributes and the start of a
-    // statement that rustfmt broke across lines.
     let mut code_lines = 0;
     for line in lines[..i].iter().rev().take(20) {
-        if says(line) {
+        if says(&line.comment) {
             return true;
         }
         let code = line.code.trim();
@@ -553,90 +1116,81 @@ fn has_safety_comment(lines: &[Line], i: usize) -> bool {
     false
 }
 
-fn manifest(path: &str, change: &Change, source: &str, out: &mut Vec<Finding>) {
-    let mut section = String::new();
-    let mut above = String::new();
-    for (i, raw) in source.lines().enumerate() {
-        let (line, comment) = raw.split_once(" #").unwrap_or((raw, ""));
-        let line = line.trim();
-        // The comment that stands directly above the present line.
-        let explained = std::mem::take(&mut above);
-        if line.starts_with('#') {
-            above = format!("{explained} {}", raw.trim_start_matches(['#', ' ']));
-        }
-        if line.starts_with('[') {
-            section = line.trim_matches(&['[', ']'][..]).to_string();
-        }
-        if !change.touches(i + 1) || line.is_empty() || line.starts_with(['#', '[']) {
-            continue;
-        }
-        let Some((key, value)) = line.split_once('=') else {
-            continue;
-        };
-        let (key, value) = (key.trim().trim_matches('"'), value.trim());
-        let mut add = |level, rule, why: String| {
-            out.push(Finding {
-                level,
-                rule,
-                path: path.into(),
-                line: i + 1,
-                why,
-            });
-        };
-        if section.contains("lints") && value.contains("\"allow\"") {
-            if is_sentence(comment) || is_about(&explained, key) {
-                continue;
-            }
-            add(
-                Level::Block,
-                "silenced-lint",
-                format!("`{key}` is switched off for the whole crate"),
-            );
-        } else if section.ends_with("dependencies") && !value.contains("path") {
-            if value.contains("\"*\"") {
-                add(
-                    Level::Block,
-                    "loose-version",
-                    format!("`{key} = \"*\"` accepts any future release"),
-                );
-            } else if !key.ends_with(".workspace") && !value.contains("workspace") && !change.is_new
-            {
-                add(
-                    Level::Note,
-                    "new-dependency",
-                    format!("`{key}`: check that it is the crate you mean (`cargo info {key}`)"),
-                );
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::git::Hunk;
 
-    fn audit(path: &str, source: &str) -> Vec<(&'static str, usize, Level)> {
-        let change = Change {
+    pub type Files<'a> = &'a [(&'a str, &'a str)];
+
+    /// The change that git would report, if all edits are in one place.
+    pub fn edit(path: &str, old: &str, new: &str) -> Change {
+        let (a, b): (Vec<&str>, Vec<&str>) = (old.lines().collect(), new.lines().collect());
+        let pairs = a.iter().zip(&b);
+        let head = pairs.take_while(|(a, b)| a == b).count();
+        let pairs = a[head..].iter().rev().zip(b[head..].iter().rev());
+        let tail = pairs.take_while(|(a, b)| a == b).count();
+        let gone = &a[head..a.len() - tail];
+        let lines = head + 1..b.len() - tail + 1;
+        let new = if lines.is_empty() {
+            head..head
+        } else {
+            lines.clone()
+        };
+        Change {
+            path: path.into(),
+            added: lines.collect(),
+            removed: gone.iter().map(|line| line.to_string()).collect(),
+            hunks: vec![Hunk {
+                new,
+                old: 0..gone.len(),
+            }],
+            is_new: false,
+        }
+    }
+
+    pub fn whole(path: &str) -> Change {
+        Change {
             path: path.into(),
             is_new: true,
             ..Change::default()
-        };
-        let mut out = Vec::new();
-        if path.ends_with("Cargo.toml") {
-            manifest(path, &change, source, &mut out);
-        } else {
-            let mut old = OldLines::default();
-            rust_file(
-                path,
-                &change,
-                &lex::scan(source),
-                source,
-                &mut old,
-                &mut out,
-            );
         }
-        out.iter().map(|f| (f.rule, f.line, f.level)).collect()
+    }
+
+    /// Audits these changes in a project with these files.
+    pub fn judge(changes: Vec<Change>, files: Files) -> Vec<Finding> {
+        let read = |path: &Path| {
+            let file = files.iter().find(|(name, _)| Path::new(name) == path);
+            file.map_or(String::new(), |(_, text)| text.to_string())
+        };
+        let below = |folder: &Path| {
+            let all = files.iter().map(|(name, _)| PathBuf::from(name));
+            all.filter(|path| {
+                path.starts_with(folder) && path.extension().is_some_and(|e| e == "rs")
+            })
+            .collect()
+        };
+        let diff = Diff {
+            base: "HEAD".into(),
+            changes,
+        };
+        run_on(&diff, &read, &below)
+    }
+
+    pub fn short(found: &[Finding]) -> Vec<(&'static str, usize, Level)> {
+        found.iter().map(|f| (f.rule, f.line, f.level)).collect()
+    }
+
+    /// A new file.
+    fn audit(path: &str, source: &str) -> Vec<(&'static str, usize, Level)> {
+        short(&judge(vec![whole(path)], &[(path, source)]))
+    }
+
+    /// One file, before and after. Only what stops it.
+    fn stops(path: &str, old: &str, new: &str) -> Vec<(&'static str, usize)> {
+        let found = judge(vec![edit(path, old, new)], &[(path, new)]);
+        let stops = found.iter().filter(|f| f.level == Level::Block);
+        stops.map(|f| (f.rule, f.line)).collect()
     }
 
     #[test]
@@ -757,9 +1311,44 @@ mod tests {
     }
 
     #[test]
+    fn asking_about_stdin_is_not_reading_from_it() {
+        let asks = "pub async fn a() -> bool {\n    std::io::stdin().is_terminal()\n}\n";
+        assert_eq!(audit("src/lib.rs", asks), []);
+        let blocked =
+            |src: &str| -> Vec<usize> { audit("src/lib.rs", src).iter().map(|f| f.1).collect() };
+        let reads = "    std::io::stdin().read_line(&mut b);\n}\n";
+        assert_eq!(blocked(&asks.replace("}\n", reads)), [3]);
+        let one_line = asks.replace(
+            "is_terminal()",
+            "is_terminal() && io::stdin().lines().any(c)",
+        );
+        assert_eq!(blocked(&one_line), [2]);
+    }
+
+    #[test]
     fn some_unwraps_only_pass_a_panic_on() {
         let fine = "fn a() {\n    m.lock().unwrap().push(1);\n    let g = self\n        .map\n        .read()\n        .unwrap();\n    t.join().unwrap();\n    Regex::new(r\"^a+$\").unwrap();\n}\n";
         assert_eq!(audit("src/lib.rs", fine), []);
+        for fine in [
+            "Regex::new(\n        r\"^a+$\",\n    )\n    .unwrap()",
+            "Regex::new(\n        r\"(?x)\n        ^a+$ # it's (all\n        \",\n    )\n    .unwrap()",
+            "regex::RegexSet::new([\"a\", \"b\"]).unwrap()",
+            "ready\n        // a poisoned lock\n        .wait_while(guard, |a| !*a)\n        .unwrap()",
+        ] {
+            let source = format!("fn a() -> A {{\n    {fine}\n}}\n");
+            assert_eq!(audit("src/lib.rs", &source), [], "{fine}");
+        }
+        for not in [
+            "Regex::new(\n        &input,\n    )\n    .unwrap()",
+            "Regex::new(&format!(\"{a}+\")).unwrap()",
+            "child.wait().unwrap()",
+            "a.map(Result::unwrap)",
+            "Option::unwrap(a)",
+            "a.unwrap_err()",
+        ] {
+            let source = format!("fn a() -> A {{\n    {not}\n}}\n");
+            assert_eq!(audit("src/lib.rs", &source).len(), 1, "{not}");
+        }
         let not = "fn a() {\n    m.lock().unwrap().pop().unwrap();\n    Regex::new(&input).unwrap();\n    file.read(&mut buffer).unwrap();\n    path.parent()\n        .unwrap();\n}\n";
         let lines: Vec<usize> = audit("src/lib.rs", not).iter().map(|f| f.1).collect();
         assert_eq!(lines, [2, 3, 4, 6]);
@@ -778,17 +1367,22 @@ mod tests {
     }
 
     #[test]
+    fn a_condition_that_is_always_true_hides_nothing() {
+        let src = "#[test]\n#[cfg_attr(all(), ignore)]\nfn a() {}\n#[cfg_attr(not(any()), allow(warnings))]\nfn b() {}\n#[cfg_attr(windows, allow(unused))]\nfn c() {}\n#[test]\n#[cfg_attr(miri, ignore)]\nfn d() {}\n";
+        let block = Level::Block;
+        let want = [("ignored-test", 2, block), ("silenced-lint", 4, block)];
+        assert_eq!(audit("src/a.rs", src), want);
+    }
+
+    #[test]
     fn a_reason_does_not_switch_off_an_old_test() {
         let source = "#[test]\n#[ignore = \"flaky\"]\nfn old() {}\n#[test]\n#[ignore = \"needs a printer\"]\nfn new() {}\n";
-        let change = Change {
-            path: "tests/a.rs".into(),
-            added: vec![2, 4, 5, 6],
-            ..Change::default()
-        };
-        let (mut old, mut out) = (OldLines::default(), Vec::new());
-        let lines = lex::scan(source);
-        rust_file("tests/a.rs", &change, &lines, source, &mut old, &mut out);
-        let found: Vec<_> = out.iter().map(|f| (f.line, f.level)).collect();
+        let old = "#[test]\nfn old() {}\n";
+        let found = judge(
+            vec![edit("tests/a.rs", old, source)],
+            &[("tests/a.rs", source)],
+        );
+        let found: Vec<_> = found.iter().map(|f| (f.line, f.level)).collect();
         assert_eq!(found, [(2, Level::Block), (5, Level::Note)]);
     }
 
@@ -820,79 +1414,64 @@ mod tests {
 
     #[test]
     fn moved_code_is_not_new() {
-        let folder = std::env::temp_dir().join(format!("rustsure-moved-{}", std::process::id()));
-        std::fs::create_dir_all(&folder).unwrap();
         let new = "pub fn a() {\n    x.unwrap();\n    x.unwrap();\n    unsafe { f() }\n}\n";
-        std::fs::write(folder.join("new.rs"), new).unwrap();
-        let blamed = |removed: &[&str]| {
-            let gone = Change {
-                path: "old.rs".into(),
-                removed: removed.iter().map(|line| line.to_string()).collect(),
-                ..Change::default()
-            };
-            let come = Change {
-                path: "new.rs".into(),
-                is_new: true,
-                ..Change::default()
-            };
-            let diff = Diff {
-                base: "HEAD".into(),
-                changes: vec![gone, come],
-            };
-            let found = run(&folder, &diff);
+        let blamed = |old: &str| {
+            let changes = vec![edit("src/old.rs", old, ""), whole("src/new.rs")];
+            let found = judge(changes, &[("src/new.rs", new)]);
             found.iter().map(|f| f.line).collect::<Vec<_>>()
         };
         // One of the two was there before, the other one is new.
-        assert_eq!(blamed(&["  x.unwrap();", "  unsafe { f() }"]), [3]);
+        assert_eq!(blamed("  x.unwrap();\n  unsafe { f() }"), [3]);
         // The block lost its explanation on the way.
-        let lost = ["// SAFETY: checked", "unsafe { f() }"];
-        assert_eq!(blamed(&lost), [2, 3, 4]);
-        std::fs::remove_dir_all(&folder).unwrap();
+        assert_eq!(blamed("// SAFETY: checked\nunsafe { f() }"), [2, 3, 4]);
+        // The explanation of another block says nothing about this one.
+        let other = "unsafe { f() }\n\n// SAFETY: checked\nunsafe { g() }";
+        assert_eq!(blamed(other), [2, 3]);
+        // `unsafe {` alone says nothing about what is in it.
+        let long = "unsafe {\n  g()\n}\n  x.unwrap();\n  x.unwrap();";
+        let new = new.replace("unsafe { f() }", "unsafe {\n  f()\n}");
+        let changes = vec![edit("src/old.rs", long, ""), whole("src/new.rs")];
+        assert_eq!(judge(changes, &[("src/new.rs", &new)]).len(), 1);
+        // In a test it was fine. In the product it is new.
+        let in_test = "#[cfg(test)]\nmod t {\n  fn b() {\n    x.unwrap();\n    x.unwrap();\n  }\n}";
+        assert_eq!(blamed(in_test), [2, 3, 4]);
     }
 
     #[test]
     fn an_edited_line_is_not_new() {
-        // The old lines and the new ones, both at line 1.
         let blamed = |old: &str, new: &str| {
-            let count = new.lines().count();
-            let change = Change {
-                path: "src/a.rs".into(),
-                added: (1..=count).collect(),
-                removed: old.lines().map(String::from).collect(),
-                hunks: vec![Hunk {
-                    new: 1..1 + count,
-                    old: 0..old.lines().count(),
-                }],
-                is_new: false,
-            };
-            let (lines, mut out) = (lex::scan(new), Vec::new());
-            rust_file(
-                "src/a.rs",
-                &change,
-                &lines,
-                new,
-                &mut OldLines::default(),
-                &mut out,
-            );
-            out.iter().map(|f| f.rule).collect::<Vec<_>>()
+            let found = stops("src/a.rs", old, new);
+            found.into_iter().map(|(rule, _)| rule).collect::<Vec<_>>()
         };
-        assert!(blamed(
-            "a.lock().unwrap().pop().unwrap();",
-            "a.lock().pop().unwrap();"
-        )
-        .is_empty());
-        assert!(blamed("unsafe { f(a) }", "unsafe { f(b) }").is_empty());
-        assert!(blamed("// None: a.unwrap()\na.unwrap();", "b.unwrap();").is_empty());
+        for (old, new) in [
+            (
+                "a.lock().unwrap().pop().unwrap();",
+                "a.lock().pop().unwrap();",
+            ),
+            ("unsafe { f(a) }", "unsafe { f(b) }"),
+            ("// None: a.unwrap()\na.unwrap();", "b.unwrap();"),
+            // A comment behind the call is no part of it, before or after.
+            ("a.unwrap(); // why not", "b.unwrap();"),
+            ("a.unwrap();", "b.unwrap(); // was a"),
+            (
+                "// SAFETY: checked\nunsafe { f() }\na.unwrap()",
+                "// SAFETY: checked\nunsafe { g() }\nb.unwrap()",
+            ),
+        ] {
+            assert!(blamed(old, new).is_empty(), "{old} -> {new}");
+        }
         // It must not hide what got worse.
         assert_eq!(blamed("a?;", "a.unwrap();"), ["unwrap"]);
         assert_eq!(blamed("a.unwrap_or(1);", "a.unwrap();"), ["unwrap"]);
         assert_eq!(blamed("// a.unwrap()\na?;", "a.unwrap();"), ["unwrap"]);
+        assert_eq!(blamed("a?; // never .unwrap()", "a.unwrap();"), ["unwrap"]);
+        assert_eq!(blamed("a?;", "a.expect(\"\");"), ["empty-reason"]);
         assert_eq!(
-            blamed("a.unwrap();", "a.unwrap();\nb.unwrap();"),
+            blamed("a.unwrap();", "b.unwrap();\nc.unwrap();"),
             ["unwrap"; 2]
         );
         assert_eq!(
-            blamed("// SAFETY: checked\nunsafe { f() }", "unsafe { f() }"),
+            blamed("// SAFETY: checked\nunsafe { f() }", "unsafe { g() }"),
             ["unsafe"]
         );
         let lints = ["#[allow(dead_code)]", "#[allow(clippy::all)]"];
@@ -928,20 +1507,7 @@ mod tests {
                 ],
                 is_new: false,
             };
-            let diff = Diff {
-                base: "HEAD".into(),
-                changes: vec![change],
-            };
-            let (lines, mut out) = (lex::scan(&new), Vec::new());
-            let mut old = OldLines::of(&diff);
-            rust_file(
-                "src/a.rs",
-                &diff.changes[0],
-                &lines,
-                &new,
-                &mut old,
-                &mut out,
-            );
+            let out = judge(vec![change], &[("src/a.rs", &new)]);
             assert_eq!(
                 out.iter().map(|f| f.line).collect::<Vec<_>>(),
                 [5],
@@ -964,18 +1530,213 @@ mod tests {
 
     #[test]
     fn notices_when_tests_get_weaker() {
-        let diff = Diff {
-            base: "HEAD".into(),
-            changes: vec![Change {
-                path: "tests/gone.rs".into(),
-                removed: vec!["#[test]".into(), "    assert_eq!(a, b);".into()],
-                ..Change::default()
-            }],
-        };
-        let found = run(Path::new("/nowhere"), &diff);
+        let gone = edit("tests/gone.rs", "#[test]\n    assert_eq!(a, b);", "");
+        let found = judge(vec![gone], &[]);
         assert_eq!(found.len(), 2);
         assert!(found
             .iter()
             .all(|f| f.rule == "weaker-tests" && f.path == "tests/gone.rs"));
+    }
+
+    const TESTS: &str = "fn a() {\n    assert!(b > 0);\n}\n#[cfg(test)]\nmod t {\n    #[test]\n    fn c() {\n        assert_eq!(a(), 1);\n        assert!(d());\n    }\n}\n";
+
+    #[test]
+    fn only_assertions_of_tests_count() {
+        let stops = |from: &str, to: &str| stops("src/a.rs", TESTS, &TESTS.replace(from, to));
+        // In the product an error is better than a panic.
+        assert_eq!(stops("assert!(b > 0);", "if b == 0 { return e; }"), []);
+        assert_eq!(stops("        assert!(d());\n", ""), [("weaker-tests", 0)]);
+        // These always pass, so they check nothing.
+        for empty in [
+            "assert!(true);",
+            "assert_eq!(1, 1);",
+            "assert!(d() || true);",
+            "debug_assert!(d());",
+        ] {
+            assert_eq!(
+                stops("assert!(d());", empty),
+                [("weaker-tests", 0)],
+                "{empty}"
+            );
+        }
+        assert_eq!(stops("assert!(d());", "assert_ok(d());"), []);
+        assert_eq!(stops("assert!(d());", "command().assert().success();"), []);
+    }
+
+    #[test]
+    fn a_test_in_a_comment_is_gone() {
+        let old = "#[test]\nfn a() {\n    assert!(b);\n}\n";
+        let new = format!("/*\n{old}*/\n");
+        // The lines of the test are the same as before, so they are in no hunk.
+        let change = Change {
+            added: vec![1, 6],
+            hunks: vec![
+                Hunk {
+                    new: 1..2,
+                    old: 0..0,
+                },
+                Hunk {
+                    new: 6..7,
+                    old: 0..0,
+                },
+            ],
+            path: "tests/a.rs".into(),
+            ..Change::default()
+        };
+        let found = judge(vec![change], &[("tests/a.rs", &new)]);
+        assert_eq!(short(&found), [("weaker-tests", 0, Level::Block); 2]);
+    }
+
+    #[test]
+    fn a_module_that_only_tests_have_is_test_code() {
+        let root = "#[cfg(test)]\nmod checks;\nmod plain;\n";
+        let code = "pub fn a() {\n    b.unwrap();\n}\n";
+        let files = [
+            ("src/lib.rs", root),
+            ("src/checks.rs", code),
+            ("src/plain.rs", code),
+        ];
+        assert_eq!(judge(vec![whole("src/checks.rs")], &files).len(), 0);
+        assert_eq!(judge(vec![whole("src/plain.rs")], &files).len(), 1);
+    }
+
+    #[test]
+    fn a_module_that_nobody_names_takes_its_tests_along() {
+        let test = "#[test]\nfn a() { assert!(b); }\n";
+        let old = "mod a;\n#[cfg(test)]\nmod checks;\n";
+        let judged = |new: &str, more: Files| {
+            let files = [&[("src/lib.rs", new), ("src/checks.rs", test)], more].concat();
+            let mut changes = vec![edit("src/lib.rs", old, new)];
+            changes.extend(more.iter().map(|(path, _)| whole(path)));
+            short(&judge(changes, &files))
+        };
+        let gone = [("weaker-tests", 0, Level::Block)];
+        assert_eq!(judged("mod a;\n", &[]), gone);
+        assert_eq!(judged("mod a;\n#[cfg(any())]\nmod checks;\n", &[]), gone);
+        // Another file has it now.
+        assert_eq!(judged("mod a;\n", &[("src/main.rs", "mod checks;")]), []);
+    }
+
+    #[test]
+    fn a_feature_that_does_not_exist_switches_a_test_off() {
+        let toml = "[package]\nname = \"a\"\n[features]\nfast = []\n";
+        let judged = |new: &str| {
+            let files = [("a/Cargo.toml", toml), ("a/tests/b.rs", new)];
+            let old = "#[test]\nfn c() { assert!(d); }\n";
+            let found = judge(vec![edit("a/tests/b.rs", old, new)], &files);
+            short(&found)
+        };
+        let test = "#[test]\nfn c() { assert!(d); }\n";
+        let never = "#[cfg(feature = \"never\")]\n";
+        assert!(judged(&format!("{never}{test}")).contains(&("ignored-test", 1, Level::Block)));
+        let whole_file = format!("#![cfg(feature = \"never\")]\n{test}");
+        assert_eq!(judged(&whole_file), [("ignored-test", 1, Level::Block)]);
+        let fast = judged(&format!("#[cfg(feature = \"fast\")]\n{test}"));
+        assert_eq!(fast, [("weaker-tests", 1, Level::Note)]);
+    }
+
+    #[test]
+    fn code_that_a_program_wrote_is_not_judged() {
+        let code = "#![allow(non_snake_case)]\nfn a() {\n    b.unwrap();\n}\n";
+        for head in [
+            "/* automatically generated by rust-bindgen 0.72.1 */\n\n",
+            "// This file is @generated by prost-build.\n",
+            "// Code generated by a tool. DO NOT EDIT.\n",
+        ] {
+            let found = audit("src/bindings.rs", &format!("{head}{code}"));
+            assert_eq!(found, [("generated-code", 1, Level::Note)], "{head}");
+        }
+        for head in [
+            "//! Works with code generated by the macro, automatically generated by us.\n",
+            "// Helpers for the generated code.\n",
+            "use a;\n// @generated\n",
+        ] {
+            let found = audit("src/a.rs", &format!("{head}{code}"));
+            assert_eq!(found.len(), 2, "{head}");
+        }
+    }
+
+    #[test]
+    fn bindings_may_have_names_like_in_c() {
+        let include = "include!(concat!(env!(\"OUT_DIR\"), \"/bindings.rs\"));\n";
+        let whole_file =
+            "#![allow(non_upper_case_globals)]\n#![allow(non_camel_case_types, non_snake_case)]\n";
+        assert_eq!(audit("src/lib.rs", &format!("{whole_file}\n{include}")), []);
+        assert_eq!(audit("src/lib.rs", whole_file).len(), 2);
+        let module = "#[allow(clippy::all)]\npub mod pb {\n    tonic::include_proto!(\"a\");\n}\n";
+        assert_eq!(audit("src/lib.rs", module), []);
+        let too_much = format!("#![allow(warnings)]\n{include}");
+        assert_eq!(audit("src/lib.rs", &too_much).len(), 1);
+    }
+
+    #[test]
+    fn a_mutable_reference_is_no_static_mut() {
+        assert_eq!(audit("src/a.rs", "fn a() -> &'static mut T { b }\n"), []);
+        assert_eq!(audit("src/a.rs", "static mut A: T = b;\n").len(), 1);
+    }
+
+    #[test]
+    fn forget_needs_a_word_about_the_drop() {
+        let src =
+            "fn a() {\n    // Dropping the payload can panic again.\n    mem::forget(b);\n}\n";
+        assert_eq!(audit("src/a.rs", src), []);
+        let not = src.replace("Dropping the payload can panic again", "Keep it");
+        assert_eq!(audit("src/a.rs", &not).len(), 1);
+    }
+
+    #[test]
+    fn a_lint_that_was_an_error_does_not_vanish() {
+        let old = "#![deny(unsafe_code)]\n#![forbid(\n    clippy::unwrap_used,\n)]\nfn a() {}\n";
+        assert_eq!(
+            stops("src/lib.rs", old, "fn a() {}\n"),
+            [("silenced-lint", 0); 2]
+        );
+        assert_eq!(stops("src/lib.rs", old, &old.replace("deny", "forbid")), []);
+        // The manifest has them now.
+        let toml = "[package]\n[lints]\nworkspace = true\n";
+        let changes = vec![
+            edit("src/lib.rs", old, "fn a() {}\n"),
+            edit("Cargo.toml", "[package]\n", toml),
+        ];
+        let files = [("src/lib.rs", "fn a() {}\n"), ("Cargo.toml", toml)];
+        assert_eq!(judge(changes, &files).len(), 0);
+    }
+
+    #[test]
+    fn many_equal_notes_become_two() {
+        let src = "#[test]\nfn a() {\n    unsafe { b() }\n    unsafe { b() }\n    unsafe { b() }\n    unsafe { b() }\n}\n";
+        let found = judge(vec![whole("tests/a.rs")], &[("tests/a.rs", src)]);
+        assert_eq!(
+            short(&found),
+            [("unsafe", 3, Level::Note), ("unsafe", 4, Level::Note)]
+        );
+        assert_eq!(found[1].why, "3 more like this in the file");
+    }
+
+    #[test]
+    fn a_changed_answer_is_worth_a_look() {
+        let edits = vec![
+            edit("tests/a.snap", "1", "2"),
+            edit("tests/b.snap", "1", "2"),
+        ];
+        let found = judge(edits, &[]);
+        assert_eq!(short(&found), [("changed-answers", 0, Level::Note)]);
+        assert!(found[0].why.contains("and 1 more"), "{}", found[0].why);
+        assert_eq!(judge(vec![whole("tests/a.snap")], &[]).len(), 0);
+        assert_eq!(
+            judge(vec![edit("tests/golden/a.txt", "1", "2")], &[]).len(),
+            1
+        );
+        assert_eq!(judge(vec![edit("docs/a.txt", "1", "2")], &[]).len(), 0);
+    }
+
+    #[test]
+    fn a_large_new_file_is_quick() {
+        // 50,000 lines and 10,000 findings in one hunk. It took 12 s when every finding
+        // read the hunk again.
+        let new = "fn a() {\n    b.unwrap();\n    c.unwrap();\n    d;\n}\n".repeat(10_000);
+        let start = std::time::Instant::now();
+        assert_eq!(stops("src/a.rs", "", &new).len(), 20_000);
+        assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
     }
 }
