@@ -133,6 +133,11 @@ fn has(text: &str, parts: &[&str]) {
 fn agent() {
     let mut prompt = String::new();
     std::io::Read::read_to_string(&mut std::io::stdin(), &mut prompt).unwrap();
+    // For the test program this is the name of a test that does not exist.
+    if let Some(place) = std::env::args().find_map(|a| Some(a.strip_prefix("prompt=")?.to_string()))
+    {
+        prompt = place;
+    }
     let mut call = 1;
     while Path::new(&format!("../prompt{call}")).exists() {
         call += 1;
@@ -167,6 +172,9 @@ fn act(action: &str) {
         }
         "delete-manifest" => {
             std::fs::remove_file("Cargo.toml").ok();
+        }
+        "keep-prompt" => {
+            std::fs::copy(".rustsure-prompt.md", "../kept").ok();
         }
         "nothing" | "delete-tests" => {}
         "other-file" => std::fs::write("a.txt", "agent").unwrap(),
@@ -254,4 +262,65 @@ fn a_deleted_manifest_comes_back() {
     let (_, out) = p.drive("wrong delete-manifest", &["--rounds", "3"]);
     has(&out, &["the better state from before is back", "1 failed"]);
     assert_eq!(p.read("Cargo.toml"), manifest);
+}
+
+/// The task with everything that a shell would touch.
+const ODD: &str =
+    "Add \"double\" & 100% $HOME `x` ^ \u{fc}n\u{ef} \u{1f980} a\\\"b\\ <x> | !y!\n%PATH%";
+
+#[test]
+fn the_prompt_arrives_as_it_is() {
+    let me = std::env::current_exe().unwrap();
+    let agent = ["--", me.to_str().unwrap(), "agent", "--exact", "--ignored"];
+    for place in [&[][..], &["prompt={}"]] {
+        let p = Project::new();
+        let (code, out) = p.run(
+            &[&["drive", ODD], &agent[..], place].concat(),
+            "good nothing",
+        );
+        assert_eq!(code, 0, "{out}");
+        assert!(p.prompt(1).starts_with(ODD), "{}", p.prompt(1));
+    }
+}
+
+/// Longer than the command line of Windows, and longer than one argument on Linux.
+#[test]
+fn a_prompt_that_is_too_long_comes_as_a_file() {
+    let p = Project::new();
+    p.write("task.txt", &"Double it. ".repeat(15_000));
+    p.commit();
+    let me = std::env::current_exe().unwrap();
+    let agent = [
+        me.to_str().unwrap(),
+        "agent",
+        "--exact",
+        "--ignored",
+        "prompt={}",
+    ];
+    let (code, out) = p.run(
+        &[&["drive", "task.txt", "--"], &agent[..]].concat(),
+        "good nothing",
+    );
+    assert_eq!(code, 0, "{out}");
+    has(&p.prompt(1), &["Read the file .rustsure-prompt.md"]);
+    assert!(!p.0.join(".rustsure-prompt.md").exists());
+}
+
+/// npm installs its programs this way. The space in the path is there on purpose.
+#[test]
+#[cfg(windows)]
+fn a_batch_file_can_be_the_agent() {
+    let me = std::env::current_exe().unwrap();
+    let call = format!("@\"{}\" agent --exact --ignored %*\r\n", me.display());
+    for (name, place) in [("../an agent", ""), ("../an agent.cmd", "prompt={}")] {
+        let p = Project::new();
+        p.write("../an agent.cmd", &call);
+        p.write("../an agent", "#!/bin/sh\n"); // npm puts this next to it
+        let args = ["drive", ODD, "--", name, place];
+        let used = args.len() - usize::from(place.is_empty());
+        let (code, out) = p.run(&args[..used], "good+keep-prompt nothing");
+        assert_eq!(code, 0, "{out}");
+        let prompt = p.read("../kept") + &p.prompt(1);
+        assert!(prompt.starts_with(ODD), "{prompt}");
+    }
 }

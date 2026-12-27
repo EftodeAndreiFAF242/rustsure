@@ -8,6 +8,7 @@ use crate::audit::counted;
 use crate::best::{files, Best, Quality};
 use crate::check::{self, Options};
 use crate::{git, init, record, scan};
+use std::ffi::OsStr;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, ExitStatus, Stdio};
@@ -267,10 +268,21 @@ fn review_prompt(task: &str, advice: &str, facts: &str) -> String {
 
 /// Starts the agent and waits. False if it ended with an error or took too long.
 pub fn ask(root: &Path, plan: &Plan, prompt: &str) -> Result<bool, String> {
-    let in_place = plan.agent.iter().any(|a| a.contains("{}"));
-    let args = plan.agent[1..].iter().map(|a| a.replace("{}", prompt));
     let name = &plan.agent[0];
-    let mut child = Command::new(program(name))
+    let program = program(name);
+    let in_place = plan.agent[1..].iter().any(|arg| is_place(arg));
+    let mut text = prompt.to_string();
+    let file = root.join(PROMPT_FILE);
+    let too_long = in_place && !fits(&program, prompt);
+    if too_long {
+        std::fs::write(&file, prompt).map_err(|e| format!("{}: {e}", file.display()))?;
+        text = format!("Read the file {PROMPT_FILE} in this folder and do what it says.");
+    }
+    let args = plan.agent[1..].iter().map(|arg| match is_place(arg) {
+        true => arg.replace("{}", &text),
+        false => arg.clone(),
+    });
+    let mut child = Command::new(&program)
         .args(args)
         .current_dir(root)
         .env("PWD", root) // some agents trust this more than the real folder
@@ -281,17 +293,51 @@ pub fn ask(root: &Path, plan: &Plan, prompt: &str) -> Result<bool, String> {
             Stdio::piped()
         })
         .spawn()
-        .map_err(|e| format!("could not start `{name}`: {e}"))?;
+        .map_err(|e| format!("could not start `{name}`: {e}{}", hint(&e)))?;
     if let Some(mut stdin) = child.stdin.take() {
         // In a thread, because an agent that never reads would block this program.
-        let (prompt, name) = (prompt.to_owned(), name.clone());
+        let name = name.clone();
         std::thread::spawn(move || {
-            if stdin.write_all(prompt.as_bytes()).is_err() {
+            if stdin.write_all(text.as_bytes()).is_err() {
                 println!("note: `{name}` did not read its prompt from stdin. Put {{}} where the prompt belongs in its command.");
             }
         });
     }
-    Ok(wait(&mut child, plan.limit)?.is_some_and(|status| status.success()))
+    let status = wait(&mut child, plan.limit)?;
+    if too_long {
+        std::fs::remove_file(&file).ok();
+    }
+    Ok(status.is_some_and(|status| status.success()))
+}
+
+/// Not in `target`: some agents do not open what `.gitignore` names. The comparison with
+/// git leaves hidden files out, so this one is not taken for work.
+const PROMPT_FILE: &str = ".rustsure-prompt.md";
+
+/// Is this where the prompt belongs? The `{}` in JSON such as `{"mcpServers":{}}` is not.
+fn is_place(arg: &str) -> bool {
+    arg.contains("{}") && !arg.contains("\":")
+}
+
+/// Can this program get the prompt as an argument? Windows takes 32,767 characters for
+/// the whole command, and quotes count twice. A batch file, and that is what npm installs
+/// there, takes one line only. Linux takes 131,072 bytes for one argument.
+fn fits(program: &Path, prompt: &str) -> bool {
+    if !cfg!(windows) {
+        return prompt.len() < 120_000;
+    }
+    let is_batch = |ext: &OsStr| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat");
+    let marks = prompt.matches(['"', '\\']).count();
+    !program.extension().is_some_and(is_batch) && prompt.encode_utf16().count() + marks < 28_000
+}
+
+/// What to do when Windows says that this is "not a valid Win32 application".
+fn hint(error: &std::io::Error) -> &'static str {
+    if cfg!(windows) && error.raw_os_error() == Some(193) {
+        ". Windows starts only .exe, .cmd and .bat files by themselves. Put the program that runs it in front, for example `powershell -File` or `bash`"
+    } else {
+        ""
+    }
 }
 
 /// None if it took too long and was stopped.
@@ -316,20 +362,32 @@ pub fn wait(child: &mut Child, limit: Duration) -> Result<Option<ExitStatus>, St
     Ok(None)
 }
 
-/// Windows starts only `.exe` files by their short name, but npm installs `.cmd` files.
+/// The file of a program. Windows finds only `.exe` files by their short name, but npm
+/// installs `.cmd` files, with a script for other systems next to them.
 pub fn program(name: &str) -> PathBuf {
-    if cfg!(windows) && Path::new(name).extension().is_none() {
-        let path = std::env::var_os("PATH").unwrap_or_default();
-        for folder in std::env::split_paths(&path) {
-            for ext in ["exe", "cmd", "bat"] {
-                let file = folder.join(name).with_extension(ext);
-                if file.is_file() {
-                    return file;
-                }
-            }
-        }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let mut folders: Vec<PathBuf> = std::env::split_paths(&path).collect();
+    // `./agent` starts in the folder of the user, and that can be a part of the workspace.
+    let has_path = name.contains(['/', '\\']);
+    if has_path {
+        folders = vec![std::env::current_dir().unwrap_or_default()];
     }
-    name.into()
+    let endings: &[&str] = if cfg!(windows) {
+        &[".exe", ".cmd", ".bat"]
+    } else {
+        &[]
+    };
+    let mut files = folders.iter().flat_map(|folder| {
+        let with = |end: &&str| folder.join(format!("{name}{end}"));
+        endings.iter().map(with)
+    });
+    if let Some(file) = files.find(|file| file.is_file()) {
+        return file;
+    }
+    match folders.first().map(|folder| folder.join(name)) {
+        Some(file) if has_path && file.is_file() => file,
+        _ => name.into(),
+    }
 }
 
 /// Runs this program again, to get the report as text.
@@ -370,6 +428,15 @@ mod tests {
         assert_eq!(text.matches("This is").count(), 1);
         let plain = "Add a flag, e.g. --json.";
         assert_eq!(with_files(root, plain), plain);
+    }
+
+    #[test]
+    fn the_prompt_goes_only_where_it_belongs() {
+        assert!(is_place("{}") && is_place("--message={}"));
+        assert!(!is_place(r#"{"mcpServers":{}}"#) && !is_place("--yes"));
+        assert!(fits(Path::new("agent.exe"), "two\nlines") && fits(Path::new("agent"), ""));
+        assert_eq!(fits(Path::new("a.CMD"), "two\nlines"), !cfg!(windows));
+        assert!(!fits(Path::new("agent"), &"long ".repeat(30_000)));
     }
 
     #[test]
