@@ -178,6 +178,25 @@ fn act(action: &str) {
         "clean" => git(here, &["clean", "-fdq"]),
         "stash" => git(here, &["stash", "-q", "-u"]),
         "delete-git" => std::fs::rename(".git", "../git").unwrap(),
+        "serve" => {
+            let wait = "std::thread::sleep(std::time::Duration::from_secs(60));";
+            std::fs::write("src/main.rs", format!("fn main() {{\n    {wait}\n}}\n")).unwrap();
+            let test = "#[test]\nfn starts() {\n    assert!(!env!(\"CARGO_BIN_EXE_demo\").is_empty());\n}\n";
+            add("tests/starts.rs", test);
+            let built = Command::new("cargo")
+                .args(["build", "-q"])
+                .status()
+                .unwrap();
+            assert!(built.success());
+            let program = std::env::current_dir().unwrap().join("target/debug/demo");
+            let nowhere = std::process::Stdio::null;
+            let mut server = Command::new(program);
+            server.stdout(nowhere()).stderr(nowhere()).spawn().unwrap();
+            add(
+                "src/main.rs",
+                "// The program that runs is older than this line.\n",
+            );
+        }
         "keep-prompt" => {
             std::fs::copy(".rustsure-prompt.md", "../kept").ok();
         }
@@ -408,4 +427,15 @@ fn a_deleted_repository_is_named() {
     let (code, out) = p.drive("good+delete-git", &[]);
     assert_eq!(code, 3, "{out}");
     has(&out, &["deleted or broken the git repository"]);
+}
+
+/// The usual end of a web task: the agent has tried its server, and forgot to stop it.
+#[test]
+fn a_program_that_still_runs_does_not_block_the_check() {
+    let p = Project::new();
+    p.write("tests/starts.rs", "//! Starts the program.\n");
+    p.commit();
+    let (code, out) = p.drive("good+serve nothing", &[]);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(out.contains("was still running"), cfg!(windows), "{out}");
 }

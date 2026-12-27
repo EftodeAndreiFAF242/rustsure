@@ -484,8 +484,42 @@ pub fn program(name: &str) -> PathBuf {
     }
 }
 
-/// Runs this program again, to get the report as text.
+/// Runs the check. A server that the agent has started and forgotten blocks it on Windows,
+/// because its file cannot be replaced. No agent finds that out from the message.
 fn check(root: &Path, base: Option<&str>, options: &Options) -> Result<(u8, String), String> {
+    let result = run_check(root, base, options)?;
+    let Some(running) = blocked_by(&result.1).filter(|_| cfg!(windows)) else {
+        return Ok(result);
+    };
+    println!(
+        "note: {running} was still running, so it could not be built again. It is stopped now"
+    );
+    let full = std::fs::canonicalize(running).unwrap_or_default();
+    let stop = "Get-Process | Where-Object { $_.Path -and ($_.Path -eq $env:STOP -or $_.Path -eq $env:STOP_FULL) } | Stop-Process -Force";
+    Command::new("powershell")
+        .args(["-NoProfile", "-Command", stop])
+        .env("STOP", running)
+        .env(
+            "STOP_FULL",
+            full.to_string_lossy().trim_start_matches(r"\\?\"),
+        )
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("could not stop {running}: {e}"))?;
+    run_check(root, base, options)
+}
+
+/// "error: failed to remove file `C:\x\target\debug\x.exe`", and then "Access is denied".
+fn blocked_by(report: &str) -> Option<&str> {
+    let (file, _) = report
+        .split_once("failed to remove file `")?
+        .1
+        .split_once('`')?;
+    file.ends_with(".exe").then_some(file)
+}
+
+/// Starts this program again, to get the report as text.
+fn run_check(root: &Path, base: Option<&str>, options: &Options) -> Result<(u8, String), String> {
     let me = std::env::current_exe().map_err(|e| e.to_string())?;
     let mut command = Command::new(me);
     command.arg("check").current_dir(root);
