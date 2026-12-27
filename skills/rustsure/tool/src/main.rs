@@ -194,7 +194,16 @@ fn dispatch(args: &[String]) -> Result<ExitCode, String> {
     match words[..] {
         [] | ["help", ..] => println!("{HELP}"),
         ["version"] => println!("rustsure {}", env!("CARGO_PKG_VERSION")),
-        ["check"] => return check::run(&project::root(&args.dir)?, &args.options),
+        ["check"] => match project::root(&args.dir) {
+            Ok(root) => return check::run(&root, &args.options),
+            // Whoever broke Cargo.toml has to repair it. That is a fail, unlike a project
+            // that is not there: a hook sends the agent back for the first one only.
+            Err(why) if why.contains("Cargo.toml") && !why.starts_with("no Cargo.toml") => {
+                println!("  FAIL  build   cargo cannot read this project\n{why}\nverdict: FAIL");
+                return Ok(ExitCode::FAILURE);
+            }
+            Err(why) => return Err(why),
+        },
         ["audit"] => {
             let root = project::root_without_cargo(&args.dir)?;
             return check::only_audit(&root, &args.options);

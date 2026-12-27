@@ -833,6 +833,20 @@ fn a_folder_without_a_project_gets_advice() {
 }
 
 #[test]
+fn a_broken_manifest_is_a_fail_and_a_missing_one_is_not() {
+    let p = Project::new("broken manifest");
+    p.add("Cargo.toml", "\n[dependencies\n");
+    let found = [
+        "  FAIL  build   cargo cannot read",
+        "Cargo.toml",
+        "verdict: FAIL",
+    ];
+    expect(p.run(&["check"]), 1, &found);
+    std::fs::remove_file(p.0.join("Cargo.toml")).unwrap();
+    expect(p.run(&["check"]), 3, &["no Cargo.toml in"]);
+}
+
+#[test]
 fn nobody_has_to_read_the_whole_report() {
     let p = Project::new("pipe");
     p.write("old.py", "def double(n):\n    return n * 2\n");
