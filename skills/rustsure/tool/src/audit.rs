@@ -740,12 +740,17 @@ fn is_old(
 /// These matter in tests too.
 fn ignored_test(file: &File, i: usize, is_new: impl Fn(&str) -> bool) -> Option<Found> {
     let ignored = ignored(&file.lines[i].code)?;
+    let is_new = is_new_test(file.change, &file.lines, i, is_new);
     let (level, why) = match ignored {
+        Ignored::Silently if is_new && is_the_custom(&file.old) => (
+            Level::Note,
+            "a skipped test proves nothing; do you run it with `--ignored`?",
+        ),
         Ignored::Silently => (
             Level::Block,
             "a skipped test proves nothing; fix it, or say why: `#[ignore = \"...\"]`",
         ),
-        Ignored::WithReason if is_new_test(file.change, &file.lines, i, is_new) => (
+        Ignored::WithReason if is_new => (
             Level::Note,
             "a skipped test proves nothing; is the reason good enough?",
         ),
@@ -758,6 +763,14 @@ fn ignored_test(file: &File, i: usize, is_new: impl Fn(&str) -> bool) -> Option<
     Some((level, "ignored-test", why.into()))
 }
 
+/// Most tests of the old file are skipped like this: a script runs them another way.
+fn is_the_custom(old: &[Line]) -> bool {
+    let is_skipped = |line: &&Line| matches!(ignored(&line.code), Some(Ignored::Silently));
+    let skipped = old.iter().filter(is_skipped).count();
+    let tests = old.iter().filter(|line| lex::is_test_marker(&line.code));
+    skipped > 0 && skipped * 2 >= tests.count()
+}
+
 fn attributes(lines: &[Line], i: usize, in_test: bool) -> Vec<Found> {
     let mut found = Vec::new();
     let code = lines[i].code.as_str();
@@ -766,7 +779,7 @@ fn attributes(lines: &[Line], i: usize, in_test: bool) -> Vec<Found> {
         let word = format!("{word}(");
         let starts = [format!("#[{word}"), format!("#![{word}")];
         starts.iter().any(|start| code.contains(start))
-            || always(code).is_some_and(|attribute| attribute.starts_with(&word))
+            || always(code, &[true, false]).is_some_and(|attribute| attribute.starts_with(&word))
     };
     if silences("allow") && !lines[i].in_macro && !gives_reason(lines, i) && !for_bindings(lines, i)
     {
@@ -799,7 +812,7 @@ fn breaks(rule: &Rule, lines: &[Line], i: usize) -> bool {
         return unwraps(code) > 0 && !fine_to_unwrap(lines, i);
     }
     let is_explained = rule.name == "escape-hatch"
-        && (code.contains("transmute") && has_safety_comment(lines, i)
+        && (code.contains("transmute") && is_safe_inside(lines, i)
             || code.contains("mem::forget(") && explains_forget(lines, i));
     rule.needles.iter().any(|n| contains_call(code, n)) && !is_explained
 }
@@ -889,18 +902,20 @@ enum Ignored {
 }
 
 /// `#[cfg_attr(all(), ignore)]` is a long way to write `#[ignore]`. The part behind a
-/// condition that is always true.
-fn always(code: &str) -> Option<&str> {
+/// condition that is always true, in test builds, in other builds or in both.
+fn always<'a>(code: &'a str, in_test: &[bool]) -> Option<&'a str> {
     let (_, rest) = code.split_once("cfg_attr(")?;
     let condition = *lex::arguments(lex::inside(rest)).first()?;
     let rest = rest.trim_start().strip_prefix(condition)?;
-    (lex::holds(condition, true) == Some(true)).then(|| rest.trim_start_matches([',', ' ']))
+    let holds = |in_test: &bool| lex::holds(condition, *in_test) == Some(true);
+    let is_always = in_test.iter().all(holds);
+    is_always.then(|| rest.trim_start_matches([',', ' ']))
 }
 
 /// Is this the `#[ignore]` of a test? In rstest a parameter can have one too, and
 /// there it only means that the parameter is no part of the test's name.
 fn ignored(code: &str) -> Option<Ignored> {
-    if always(code).is_some_and(|attribute| attribute.starts_with("ignore")) {
+    if always(code, &[true]).is_some_and(|attribute| attribute.starts_with("ignore")) {
         return Some(Ignored::Silently);
     }
     let (before, after) = code.split_once("#[ignore")?;
@@ -948,6 +963,8 @@ fn fine_to_unwrap(lines: &[Line], i: usize) -> bool {
         code[at..].starts_with(".unwrap()")
             && (FINE_TO_UNWRAP.iter().any(|end| owner.ends_with(end))
                 || is_fixed_or_poisoned(&owner)
+                || is_constant(&owner)
+                || has_fixed_length(&owner)
                 || writes_to_a_string(lines, i, &owner))
             || code[at..].starts_with(".unwrap_or")
     })
@@ -959,7 +976,9 @@ fn owner(lines: &[Line], i: usize, before: &str) -> String {
     for line in lines[..i].iter().rev().take(80) {
         let open = text.matches(['(', '[', '{']).count();
         let closed = text.matches([')', ']', '}']).count();
-        if closed <= open && !text.is_empty() && !text.starts_with('.') {
+        // The value may be the first thing in the brackets of a call, or behind a `=`.
+        let is_whole = !text.is_empty() && !text.starts_with('.') && closed <= open;
+        if is_whole && !line.code.trim_end().ends_with(['(', '=']) {
             break;
         }
         text.insert_str(0, line.code.trim());
@@ -999,6 +1018,55 @@ fn is_fixed_or_poisoned(owner: &str) -> bool {
         ".wait_timeout_while",
     ];
     is_regex && is_text || waits.iter().any(|w| name.ends_with(w)) && !arguments.is_empty()
+}
+
+/// `const A: usize = f().unwrap();` cannot panic at run time: the compiler works it out.
+fn is_constant(owner: &str) -> bool {
+    let code = match owner.split_once("const ") {
+        Some((before, code)) if before.is_empty() || before.starts_with("pub") => code,
+        _ => return false,
+    };
+    let is_item = code
+        .split_once(':')
+        .is_some_and(|(name, _)| !name.contains(' '));
+    is_item && !code.contains('|')
+}
+
+/// `u32::from_le_bytes(data[at..at + 4].try_into().unwrap())` is how the standard library
+/// shows it. With any other length than 4 it would always panic.
+fn has_fixed_length(owner: &str) -> bool {
+    const SIZES: &[(&str, usize)] = &[
+        ("16", 2),
+        ("32", 4),
+        ("64", 8),
+        ("128", 16),
+        ("usize", 8),
+        ("isize", 8),
+    ];
+    let text: String = owner.chars().filter(|c| !c.is_whitespace()).collect();
+    let slice = text.strip_suffix(".try_into()");
+    let slice = slice.and_then(|text| text.trim_end_matches(')').strip_suffix(']'));
+    let Some((before, range)) = slice.and_then(|text| text.rsplit_once('[')) else {
+        return false;
+    };
+    let Some((from, to)) = range.split_once("..") else {
+        return false;
+    };
+    let number = |text: &str| text.replace('_', "").parse::<usize>().ok();
+    let length = match (from, to.strip_prefix(from)) {
+        ("", _) => number(to),
+        (_, Some(more)) if more.starts_with('+') => number(&more[1..]),
+        _ => number(from).and_then(|from| number(to)?.checked_sub(from)),
+    };
+    let Some(length) = length else { return false };
+    let calls = ["::from_le_bytes(", "::from_be_bytes(", "::from_ne_bytes("];
+    let kind = calls.iter().filter_map(|call| before.rfind(call)).max();
+    match kind {
+        Some(at) => SIZES
+            .iter()
+            .any(|(end, size)| before[..at].ends_with(end) && *size == length),
+        None => before.contains(&format!(":[u8;{length}]=")),
+    }
 }
 
 /// `write!(text, ...)` can only fail if `text` can, and a `String` cannot.
@@ -1147,6 +1215,22 @@ fn opens_unsafe(code: &str) -> bool {
         !before.is_some_and(|c| c.is_alphanumeric() || c == '_')
             && (after.starts_with('{') || after.starts_with("impl"))
     })
+}
+
+/// Has this line a safety comment, or the `unsafe` block around it?
+fn is_safe_inside(lines: &[Line], i: usize) -> bool {
+    let mut closed = 0;
+    let mut around = (0..i).rev().take(60).filter(|at| {
+        let code = lines[*at].code.as_str();
+        let (opens, closes) = (code.matches('{').count(), code.matches('}').count());
+        closed += closes;
+        let is_around = opens > closed;
+        closed = closed.saturating_sub(opens);
+        is_around
+    });
+    let block = around.find(|at| !lines[*at].code.trim_end().ends_with("=> {"));
+    has_safety_comment(lines, i)
+        || block.is_some_and(|at| opens_unsafe(&lines[at].code) && has_safety_comment(lines, at))
 }
 
 fn has_safety_comment(lines: &[Line], i: usize) -> bool {
@@ -1397,6 +1481,12 @@ mod tests {
             "Regex::new(\n        r\"^a+$\",\n    )\n    .unwrap()",
             "Regex::new(\n        r\"(?x)\n        ^a+$ # it's (all\n        \",\n    )\n    .unwrap()",
             "regex::RegexSet::new([\"a\", \"b\"]).unwrap()",
+            "u64::from_le_bytes(data[pos..pos + 8].try_into().unwrap())",
+            "u32::from_be_bytes(head[4..8].try_into().unwrap())",
+            "f64::from_ne_bytes(\n        head[..8]\n            .try_into()\n            .unwrap(),\n    )",
+            "let b: [u8; 8] = (&data[at..at + 8]).try_into().unwrap()",
+            "const A: usize = encoded(7, false).unwrap()",
+            "pub(crate) const A: NonZeroU32 =\n        NonZeroU32::new(7).unwrap()",
             "let mut s = String::new();\n    for a in b {\n        write!(s, \"{a:02x}\").unwrap();\n    }\n    writeln!(&mut s).unwrap()",
             "ready\n        // a poisoned lock\n        .wait_while(guard, |a| !*a)\n        .unwrap()",
         ] {
@@ -1407,6 +1497,13 @@ mod tests {
             "Regex::new(\n        &input,\n    )\n    .unwrap()",
             "Regex::new(&format!(\"{a}+\")).unwrap()",
             "child.wait().unwrap()",
+            "u32::from_le_bytes(data[pos..pos + 8].try_into().unwrap())",
+            "u32::from_le_bytes(data[pos..end].try_into().unwrap())",
+            "u32::from_le_bytes(data[4..].try_into().unwrap())",
+            "u32::from_le_bytes(data.try_into().unwrap())",
+            "let b: [u8; 4] = data[..8].try_into().unwrap()",
+            "const F: fn() -> A = || a.unwrap()",
+            "let p = q as *const A; p.as_ref().unwrap()",
             "let mut s = File::create(p)?;\n    write!(s, \"a\").unwrap()",
             "let mut s = String::new();\n    let mut s = s.file();\n    write!(s, \"a\").unwrap()",
             "write!(s, \"a\").unwrap()",
@@ -1437,10 +1534,40 @@ mod tests {
 
     #[test]
     fn a_condition_that_is_always_true_hides_nothing() {
-        let src = "#[test]\n#[cfg_attr(all(), ignore)]\nfn a() {}\n#[cfg_attr(not(any()), allow(warnings))]\nfn b() {}\n#[cfg_attr(windows, allow(unused))]\nfn c() {}\n#[test]\n#[cfg_attr(miri, ignore)]\nfn d() {}\n";
+        let src = "#[test]\n#[cfg_attr(all(), ignore)]\nfn a() {}\n#[cfg_attr(not(any()), allow(warnings))]\nfn b() {}\n#[cfg_attr(windows, allow(unused))]\n#[cfg_attr(test, allow(dead_code))]\n#[cfg_attr(not(test), allow(dead_code))]\nfn c() {}\n#[test]\n#[cfg_attr(miri, ignore)]\nfn d() {}\n#[test]\n#[cfg_attr(test, ignore)]\nfn e() {}\n";
         let block = Level::Block;
-        let want = [("ignored-test", 2, block), ("silenced-lint", 4, block)];
+        let want = [
+            ("ignored-test", 2, block),
+            ("silenced-lint", 4, block),
+            ("ignored-test", 14, block),
+        ];
         assert_eq!(audit("src/a.rs", src), want);
+    }
+
+    #[test]
+    fn a_new_test_may_be_skipped_like_all_others() {
+        let test =
+            |name: &str| format!("#[test]\n#[ignore]\nfn {name}() {{\n    assert!(a);\n}}\n");
+        let levels = |old: &str, new: &str| {
+            let new = format!("{old}{new}");
+            let found = judge(vec![edit("tests/a.rs", old, &new)], &[("tests/a.rs", &new)]);
+            found.iter().map(|f| f.level).collect::<Vec<_>>()
+        };
+        assert_eq!(levels(&test("a"), &test("b")), [Level::Note]);
+        let runs = test("a").replace("#[ignore]\n", "");
+        assert_eq!(levels(&runs, &test("b")), [Level::Block]);
+        // It ran before, so the custom does not matter.
+        let old = format!("{}{runs}", test("b"));
+        let new = old.replace(&runs, &test("a"));
+        let found = judge(
+            vec![edit("tests/a.rs", &old, &new)],
+            &[("tests/a.rs", &new)],
+        );
+        assert!(
+            found.iter().any(|f| f.level == Level::Block),
+            "{:?}",
+            short(&found)
+        );
     }
 
     #[test]
@@ -1569,6 +1696,11 @@ mod tests {
         let src = "fn a() {\n    // SAFETY: same layout\n    unsafe { transmute(b) }\n}\n";
         assert!(audit("src/a.rs", src).is_empty());
         assert_eq!(audit("src/a.rs", &src.replace("SAFETY", "note")).len(), 2);
+        let src = "fn a() {\n    // SAFETY: same layout\n    unsafe {\n        if c {\n            d();\n        }\n        f(\n            transmute(b),\n        )\n    }\n}\n";
+        assert!(audit("src/a.rs", src).is_empty());
+        assert_eq!(audit("src/a.rs", &src.replace("SAFETY", "note")).len(), 2);
+        let after = "// SAFETY: same layout\nunsafe {\n    d()\n}\nf(\n    transmute(b),\n)\n";
+        assert_eq!(audit("src/a.rs", after).len(), 1);
     }
 
     #[test]
