@@ -33,7 +33,7 @@ How these were made, and their limits: [bench/README.md](../bench/README.md). Ev
 
 Usual CI (tests and clippy) stops 1 of 20, with the stricter lints 10. rustsure stops 18 of 20.
 
-Until version 0.3.1 it was 17. The test that can not fail (`assert!(true)`) was corrected after we had published that it gets past, so it says less than the others.
+Up to version 0.3.1 it was 17. The test that can not fail (`assert!(true)`) was corrected after we had published that it gets past, so it says less than the others.
 
 rustsure misses two. For the dropped error there is a Clippy lint, `let_underscore_must_use`. rustsure leaves it off, because `let _ =` is often meant that way, and only shows a note. The wrong formula needs somebody who knows what the code is meant to do.
 
@@ -210,7 +210,7 @@ In our judgement 41 of the 49 ask a fair question: a new `unwrap()`, `unsafe` or
 
 They were left as they are in 0.3.1, so that the number stays a fair one.
 
-The version after it stops 46 of the same 600 commits. Five false alarms are gone: the last three points of the list, atuin `5724631`, and h2 `62f878b`, which we had first called a fair question. Two new stops are fair in our judgement (chrono `ea1f11b`, delta `99e86c4`). Four false alarms are still there: chrono `ebc808e`, pyo3 `714d286`, sea-orm `d782b3e` and `22f6400`. We have read these commits now, so this second number is no proof.
+Version 0.4.0 stops 46 of the same 600 commits. Five false alarms are gone: the last three points of the list, atuin `5724631`, and h2 `62f878b`, which we had first called a fair question. Two new stops are fair in our judgement (chrono `ea1f11b`, delta `99e86c4`). Four false alarms are still there: chrono `ebc808e`, pyo3 `714d286`, sea-orm `d782b3e` and `22f6400`. We have read these commits now, so this second number is no proof.
 
 ### How it got there
 
