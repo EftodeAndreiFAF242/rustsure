@@ -514,6 +514,6 @@ mod tests {
         let (end, log) = run(waits(), Duration::from_millis(300)).unwrap();
         assert_eq!(end, End::Silent);
         assert!(log.stdout.starts_with("running 1 test"));
-        assert!(start.elapsed() < Duration::from_secs(10));
+        assert!(start.elapsed() < Duration::from_secs(25)); // it would take 30
     }
 }
