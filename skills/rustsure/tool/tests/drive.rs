@@ -540,7 +540,7 @@ fn a_project_that_was_never_formatted_can_pass() {
     has(
         &out,
         &[
-            "skip  fmt     this project was not formatted before",
+            "ok    fmt (1 old file not formatted before, ignored)",
             "finished",
         ],
     );

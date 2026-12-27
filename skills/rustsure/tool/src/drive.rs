@@ -341,20 +341,6 @@ impl Project<'_> {
             stop(running)?;
             (code, report) = run_check(self)?;
         }
-        if !self.tidy {
-            // The agent cannot repair that without a change in every old file.
-            report = report.replace(
-                "  FAIL  fmt     run `cargo fmt --all`\n",
-                "  skip  fmt     this project was not formatted before\n",
-            );
-            if code == 1 && !report.lines().any(|line| line.starts_with("  FAIL  ")) {
-                let none = report.lines().any(|line| line.starts_with("  none  test"));
-                let unproven = none && !self.options.allow_no_tests;
-                code = if unproven { 2 } else { 0 };
-                let verdict = if unproven { "UNPROVEN" } else { "PASS" };
-                report = report.replace("verdict: FAIL", &format!("verdict: {verdict}"));
-            }
-        }
         let missed = match code {
             0..=2 => work::not_compiled(self.root, &self.look()?)?,
             _ => Vec::new(), // cargo cannot even read the project
