@@ -4,13 +4,7 @@
 //! writes it there, `check` leaves the answer as JSON for `output`.
 
 #[path = "../../skills/rustsure/tool/src/audit.rs"]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "a page has no disk; the tests of the audit use one"
-    )
-)]
+#[expect(dead_code, reason = "a page has no disk, so it does not use `run`")]
 mod audit;
 #[path = "../../skills/rustsure/tool/src/git.rs"]
 #[expect(dead_code, reason = "a browser has no git; only the types are used")]
@@ -19,7 +13,11 @@ mod git;
 mod lex;
 
 use git::{Change, Diff, Hunk};
+use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
+
+/// What the text of the visitor is called.
+const FILE: &str = "src/lib.rs";
 
 static INPUT: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 static OUTPUT: Mutex<Vec<u8>> = Mutex::new(Vec::new());
@@ -59,7 +57,12 @@ fn answer(old: &str, new: &str) -> String {
         base: String::new(),
         changes: vec![change],
     };
-    let findings = audit::run_on(&diff, |_| new.to_string());
+    // The page knows one file. All others are empty, as if they were not there.
+    let read = |path: &Path| match path.to_str() {
+        Some(FILE) => new.to_string(),
+        _ => String::new(),
+    };
+    let findings = audit::run_on(&diff, &read, &|_| Vec::new());
     let findings: Vec<String> = findings
         .iter()
         .map(|f| {
@@ -106,7 +109,7 @@ fn compare(old: &str, new: &str) -> (Change, Vec<usize>) {
         }
     }
     let mut change = Change {
-        path: "src/lib.rs".into(),
+        path: FILE.into(),
         ..Change::default()
     };
     let mut removed = Vec::new();
@@ -130,8 +133,10 @@ fn compare(old: &str, new: &str) -> (Change, Vec<usize>) {
                 j += 1;
             }
         }
+        // Where nothing is new, git names the line before the place.
+        let is_gap = new_start > j;
         change.hunks.push(Hunk {
-            new: new_start..j + 1,
+            new: if is_gap { j..j } else { new_start..j + 1 },
             old: old_start..change.removed.len(),
         });
     }
@@ -153,6 +158,11 @@ mod tests {
             .map(|h| (h.new.clone(), h.old.clone()))
             .collect();
         assert_eq!(hunks, [(2..4, 0..1), (6..7, 1..1)]);
+        let (change, _) = compare("a\nb\nc\n", "a\nc\n");
+        assert_eq!(
+            (change.hunks[0].new.clone(), change.hunks[0].old.clone()),
+            (1..1, 0..1)
+        );
     }
 
     #[test]
@@ -173,6 +183,20 @@ mod tests {
         );
         assert_eq!(answer("", ""), r#"{"added":[],"removed":[],"findings":[]}"#);
         assert_eq!(quoted("a\n\"\\"), r#""a\u000a\"\\""#);
+    }
+
+    #[test]
+    fn a_test_that_no_longer_runs_is_found() {
+        let old = "#[test]\nfn a() {\n    assert!(b);\n}\n";
+        let json = answer(old, &format!("#[cfg(any())]\n{old}"));
+        assert!(json.contains(r#""rule":"weaker-tests","line":3"#), "{json}");
+        // The page has no other files, so nothing is said about them.
+        assert_eq!(
+            answer("mod a;\nfn b() {}\n", "fn b() {}\n")
+                .matches("rule")
+                .count(),
+            0
+        );
     }
 
     #[test]
