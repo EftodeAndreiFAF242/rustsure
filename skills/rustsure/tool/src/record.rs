@@ -4,6 +4,7 @@
 //! it first writes a script that calls the original. This program runs the script,
 //! and what the original answered goes into every later prompt.
 
+use crate::best;
 use crate::drive::{ask, program, wait, Plan};
 use crate::effects;
 use crate::git;
@@ -266,6 +267,7 @@ fn prepare(root: &Path, language: &Language, fresh: bool) -> Result<(), String> 
     let (recorder, code) = language.recorder;
     let script = root.join(language.script);
     let write = |path: PathBuf, text: &str| std::fs::write(path, text);
+    best::build_folder(root)?;
     let mut done = std::fs::create_dir_all(&folder)
         .and_then(|()| write(folder.join(recorder), code))
         // The package.json of the original may say that its files are modules of the older kind.
@@ -412,7 +414,9 @@ fn prompt(task: &str, language: &Language) -> String {
          1. Read the original code.\n\
          2. Read the script `{script}`. Two things are missing: the import of the original code, \
          and the calls `show(name, function, arguments...)`. Add them at the end of the file, and keep its first line.\n\
-         3. Run this in the project folder, it starts the script: `{command}`\n\n\
+         3. Run this in the project folder, it starts the script: `{command}`\n\
+         You are in that folder already. Start the command alone, without `cd`, `&&` or `|` around it: \
+         a longer line may not be allowed.\n\n\
          Call every function that will be ported 3 or 4 times, with different examples of real input. \
          The script then tries unusual input by itself: empty, negative, very large, with spaces, and so on. \
          Do not call anything that writes or deletes files, sends something or uses a database.\n\n\
