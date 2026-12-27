@@ -5,12 +5,12 @@ use crate::audit::{self, counted, Level};
 use crate::git::{self, Diff};
 use crate::github::{self, Mark};
 use crate::json::Json;
+pub use crate::runner::kill_tree;
+use crate::runner::{self, End, Log};
 use std::collections::BTreeSet;
-use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
-use std::process::{Child, Command, ExitCode, Output, Stdio};
-use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::process::{Command, ExitCode, Output};
+use std::time::Duration;
 
 pub struct Options {
     pub base: Option<String>,
@@ -596,49 +596,66 @@ fn test_stage(root: &Path, options: &Options, marks: &mut Vec<Mark>) -> Result<T
         .args(["test", "--workspace", "--no-fail-fast"])
         .args(&options.cargo_args)
         .current_dir(root);
-    let (ok, text) = match run_until_silent(command, options.timeout)? {
-        Run::Ended(ok, text) => (ok, text),
-        Run::Hung(text) => {
-            let stuck = stuck_tests(&text);
-            println!(
-                "  FAIL  test    no output for {} s, so it was stopped. {}",
-                options.timeout.as_secs(),
-                if stuck.is_empty() {
-                    "Run the tests one by one to find the one that hangs.".to_string()
-                } else {
-                    format!("Still running: {}", stuck.join(", "))
-                }
-            );
-            println!("        Usual causes: a `select!` or `recv` loop that never ends because a branch or a sender is still alive, a lock taken twice, a loop without an exit. If the test is only slow, raise --timeout.");
-            return Ok(Tests::Failed);
-        }
-    };
+    let (end, log) = runner::run(command, options.timeout)?;
+    if end == End::Silent {
+        print_hung(&log, options.timeout);
+        return Ok(Tests::Failed);
+    }
 
-    let (passed, failures, ignored) = count_results(&text);
+    let (passed, failed, ignored) = log.counts();
     let skipped = if ignored > 0 {
         format!(", {ignored} ignored")
     } else {
         String::new()
     };
-    if ok {
-        if passed == 0 {
+    let unfinished = log.unfinished();
+    if end == End::Exited(true) && unfinished.is_empty() {
+        let own = log.without_count();
+        if passed > 0 {
+            println!("  ok    test    {passed} passed{skipped}");
+        } else if own > 0 {
+            let programs = counted(own, "program");
+            println!("  ok    test    {programs} without a count of tests ended well{skipped}");
+        } else {
             println!("  none  test    0 tests ran{skipped}");
             return Ok(Tests::NoneRan);
         }
-        println!("  ok    test    {passed} passed{skipped}");
         return Ok(Tests::Passed);
     }
-    println!("  FAIL  test    {passed} passed, {failures} failed{skipped}");
-    let details = failure_details(&text);
+    if end == End::Exited(true) {
+        // Cargo is content, but the tests that were still to come never ran.
+        let names = unfinished.join(", ");
+        println!("  FAIL  test    {passed} passed, but {names} ended before all of its tests did");
+        println!("        Something there calls `std::process::exit`. A test has to return, or the others in its file are lost.");
+        return Ok(Tests::Failed);
+    }
+    if passed + failed == 0 && log.stderr.contains("(never executed)") {
+        println!("  none  test    the tests are built for another system, so they cannot run here");
+        println!(
+            "        To run them on this computer: rustsure check -- --target {}",
+            host(root)
+        );
+        return Ok(Tests::NoneRan);
+    }
+
+    let details = failure_details(&log.stdout);
+    if failed > 0 {
+        println!("  FAIL  test    {passed} passed, {failed} failed{skipped}");
+    } else if log.has_programs() {
+        let programs = programs_to_rerun(&log.stderr);
+        println!("  FAIL  test    {passed} passed, but not everything ran well: {programs}");
+    } else {
+        println!("  FAIL  test    the tests do not build");
+    }
     marks.extend(details.iter().filter_map(|block| failed_test(block)));
-    if details.is_empty() {
+    if details.is_empty() || !unfinished.is_empty() {
         // A crash (stack overflow, abort, segfault) leaves no summary behind.
-        print_tail(&text, 20);
+        print_tail(&without_progress(&log.stderr), 20);
     }
     for block in details.iter().take(MAX_FAILED_TESTS) {
         println!();
         for line in block {
-            println!("    {line}");
+            println!("    {}", cut(line));
         }
     }
     if details.len() > MAX_FAILED_TESTS {
@@ -651,19 +668,69 @@ fn test_stage(root: &Path, options: &Options, marks: &mut Vec<Mark>) -> Result<T
     Ok(Tests::Failed)
 }
 
-fn count_results(text: &str) -> (usize, usize, usize) {
-    let mut totals = (0, 0, 0);
-    for line in text.lines().filter(|l| l.starts_with("test result:")) {
-        let number = |word: &str| {
-            line.split(['.', ';'])
-                .find_map(|part| part.trim().strip_suffix(word)?.trim().parse::<usize>().ok())
-                .unwrap_or(0)
-        };
-        totals.0 += number("passed");
-        totals.1 += number("failed");
-        totals.2 += number("ignored");
+fn print_hung(log: &Log, limit: Duration) {
+    let stuck = log.stuck();
+    let place = if !stuck.is_empty() {
+        format!("Still running: {}", stuck.join(", "))
+    } else if let Some(name) = log.last_program() {
+        format!("It happened in {name}. Run its tests one by one to find the one that hangs.")
+    } else {
+        "Run the tests one by one to find the one that hangs.".into()
+    };
+    println!(
+        "  FAIL  test    no output for {} s, so it was stopped. {place}",
+        limit.as_secs()
+    );
+    println!("        Usual causes: a `select!` or `recv` loop that never ends because a branch or a sender is still alive, a lock taken twice, a loop without an exit. If the test is only slow, raise --timeout.");
+}
+
+/// The name of the system that this computer runs, for `--target`.
+fn host(root: &Path) -> String {
+    let out = Command::new("rustc").arg("-vV").current_dir(root).output();
+    let text = out.map_or_else(
+        |_| String::new(),
+        |o| String::from_utf8_lossy(&o.stdout).into(),
+    );
+    let mut lines = text.lines();
+    let host = lines.find_map(|line| line.strip_prefix("host: "));
+    host.unwrap_or("<host>").into()
+}
+
+/// Cargo says it for each of them: ``error: test failed, to rerun pass `--test own` ``.
+fn programs_to_rerun(stderr: &str) -> String {
+    let lines = stderr
+        .lines()
+        .filter_map(|line| line.split_once(", to rerun pass `"));
+    let names = lines.map(|(_, name)| format!("`cargo test {}`", name.trim_end_matches('`')));
+    names.collect::<Vec<_>>().join(", ")
+}
+
+/// What cargo prints while everything is fine.
+fn without_progress(stderr: &str) -> String {
+    let words = [
+        "Compiling",
+        "Finished",
+        "Running",
+        "Doc-tests",
+        "Checking",
+        "Downloaded",
+    ];
+    let is_progress = |line: &&str| {
+        let word = line.split_whitespace().next().unwrap_or("");
+        line.starts_with("   ") && words.contains(&word)
+    };
+    let lines = stderr.lines().filter(|line| !is_progress(line));
+    lines.map(|line| format!("{line}\n")).collect()
+}
+
+/// A failed comparison of two long lists is one line with all of their content.
+fn cut(line: &str) -> String {
+    const MOST: usize = 400;
+    let mut text: String = line.chars().take(MOST).collect();
+    if text.len() < line.len() {
+        text += " ... (cut)";
     }
-    totals
+    text
 }
 
 /// The `---- name stdout ----` blocks, without backtraces.
@@ -680,12 +747,27 @@ fn failure_details(text: &str) -> Vec<Vec<String>> {
         {
             inside = false;
         } else if inside && !line.trim().is_empty() && !line.starts_with("note: run with") {
-            if let Some(block) = blocks.last_mut().filter(|b| b.len() < 14) {
+            if let Some(block) = blocks.last_mut() {
                 block.push(line.to_string());
             }
         }
     }
-    blocks
+    blocks.into_iter().map(shorten).collect()
+}
+
+/// What the test has printed itself comes first, and the reason why it failed last.
+fn shorten(mut block: Vec<String>) -> Vec<String> {
+    const MOST: usize = 14;
+    if block.len() > MOST {
+        let panic = block.iter().position(|line| line.contains("panicked at "));
+        // Keep a little of what came before it.
+        let from = panic.map_or(1, |at| at.saturating_sub(3).max(1));
+        if from > 1 {
+            block.splice(1..from, [format!("... ({} lines cut)", from - 1)]);
+        }
+        block.truncate(MOST);
+    }
+    block
 }
 
 /// `---- a::b stdout ----`, then `thread 'a::b' (12) panicked at src/a.rs:3:5:` and the reason.
@@ -701,127 +783,27 @@ fn failed_test(block: &[String]) -> Option<Mark> {
         .trim_end_matches(':');
     let mut parts = place.rsplitn(3, ':').skip(1); // the column
     let line = parts.next()?.parse().ok()?;
+    let file = parts.next()?.replace('\\', "/");
+    if Path::new(&file).is_absolute() {
+        return None; // in a dependency, or in the temporary file of a doc test
+    }
     Some(Mark {
         blocks: true,
-        file: parts.next()?.replace('\\', "/"),
+        file,
         line,
         title: format!("test {name} failed"),
-        text: block[at + 1..].join("\n"),
+        text: block[at + 1..]
+            .iter()
+            .map(|line| cut(line))
+            .collect::<Vec<_>>()
+            .join("\n"),
     })
 }
 
 fn print_tail(text: &str, count: usize) {
     let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
     for line in &lines[lines.len().saturating_sub(count)..] {
-        println!("    {line}");
-    }
-}
-
-enum Run {
-    Ended(bool, String),
-    /// The output so far.
-    Hung(String),
-}
-
-/// Runs to the end, or until the tests print nothing for `limit`. Compiling may
-/// take as long as it needs; the clock starts with the first test.
-fn run_until_silent(mut command: Command, limit: Duration) -> Result<Run, String> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
-    }
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("could not run cargo test: {e}"))?;
-
-    let (send, receive) = mpsc::channel::<(bool, String)>();
-    if let Some(out) = child.stdout.take() {
-        forward(out, true, send.clone());
-    }
-    if let Some(err) = child.stderr.take() {
-        forward(err, false, send.clone());
-    }
-    drop(send);
-
-    // Test results go to stdout; keep stderr apart so its lines do not cut into them.
-    let (mut stdout, mut stderr) = (String::new(), String::new());
-    let mut last_sign = Instant::now();
-    loop {
-        let left = if stdout.is_empty() {
-            Duration::from_secs(3600)
-        } else {
-            limit.saturating_sub(last_sign.elapsed())
-        };
-        match receive.recv_timeout(left) {
-            Ok((is_stdout, line)) => {
-                // Cargo reports a slow test after 60 s. That is no sign of progress.
-                if !line.contains(SLOW_TEST) {
-                    last_sign = Instant::now();
-                }
-                if is_stdout {
-                    stdout.push_str(&line);
-                } else {
-                    stderr.push_str(&line);
-                }
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                kill_tree(&mut child);
-                return Ok(Run::Hung(stdout));
-            }
-        }
-    }
-    let status = child.wait().map_err(|e| e.to_string())?;
-    Ok(Run::Ended(status.success(), stderr + &stdout))
-}
-
-const SLOW_TEST: &str = " has been running for over ";
-
-/// `test a::b has been running for over 60 seconds`
-fn stuck_tests(text: &str) -> Vec<&str> {
-    text.lines()
-        .filter_map(|l| l.strip_prefix("test ")?.split_once(SLOW_TEST))
-        .map(|(name, _)| name)
-        .collect()
-}
-
-fn forward(
-    stream: impl Read + Send + 'static,
-    is_stdout: bool,
-    send: mpsc::Sender<(bool, String)>,
-) {
-    std::thread::spawn(move || {
-        let mut reader = BufReader::new(stream);
-        let mut line = Vec::new();
-        while matches!(reader.read_until(b'\n', &mut line), Ok(n) if n > 0) {
-            let text = String::from_utf8_lossy(&line).into_owned();
-            if send.send((is_stdout, text)).is_err() {
-                return;
-            }
-            line.clear();
-        }
-    });
-}
-
-/// `cargo test` starts the test binaries itself, so killing cargo is not enough.
-pub fn kill_tree(child: &mut Child) {
-    let id = child.id().to_string();
-    let result = if cfg!(windows) {
-        Command::new("taskkill")
-            .args(["/T", "/F", "/PID", &id])
-            .output()
-    } else {
-        Command::new("kill")
-            .args(["-9", &format!("-{id}")])
-            .output()
-    };
-    if !result.is_ok_and(|o| o.status.success()) {
-        // rustsure: ok it may have exited by itself in the meantime
-        let _ = child.kill();
+        println!("    {}", cut(line));
     }
 }
 
@@ -863,12 +845,6 @@ mod tests {
     }
 
     #[test]
-    fn adds_up_every_test_binary() {
-        let text = "test result: ok. 3 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s\nx\ntest result: FAILED. 2 passed; 4 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.20s\n";
-        assert_eq!(count_results(text), (5, 4, 1));
-    }
-
-    #[test]
     fn keeps_the_panic_and_drops_the_noise() {
         let text = "failures:\n\n---- t::a stdout ----\n\nthread 't::a' panicked at src/lib.rs:3:5:\nassertion failed\nnote: run with `RUST_BACKTRACE=1`\n\n\nfailures:\n    t::a\n\ntest result: FAILED. 0 passed; 1 failed;\n";
         let d = failure_details(text);
@@ -892,27 +868,16 @@ mod tests {
     }
 
     #[test]
-    fn names_the_stuck_test() {
-        let text =
-            "running 2 tests\ntest a ... ok\ntest t::b has been running for over 60 seconds\n";
-        assert_eq!(stuck_tests(text), ["t::b"]);
-    }
-
-    #[test]
-    fn stops_a_command_that_goes_silent() {
-        let mut command = if cfg!(windows) {
-            let mut c = Command::new("cmd");
-            c.args(["/C", "echo running 1 test&ping -n 30 127.0.0.1 >nul"]);
-            c
-        } else {
-            let mut c = Command::new("sh");
-            c.args(["-c", "echo running 1 test; sleep 30"]);
-            c
-        };
-        command.env("LC_ALL", "C");
-        let start = Instant::now();
-        let result = run_until_silent(command, Duration::from_millis(300)).unwrap();
-        assert!(matches!(result, Run::Hung(text) if text.starts_with("running 1 test")));
-        assert!(start.elapsed() < Duration::from_secs(10));
+    fn the_reason_of_a_failure_is_not_cut_off() {
+        let steps: String = (0..40).map(|n| format!("step {n}\n")).collect();
+        let text = format!("---- a stdout ----\n{steps}thread 'a' panicked at src/lib.rs:3:5:\nthe reason\n\nfailures:\n");
+        let block = &failure_details(&text)[0];
+        assert_eq!(block[1], "... (37 lines cut)");
+        assert_eq!(block.last().unwrap(), "the reason");
+        assert_eq!(failed_test(block).unwrap().line, 3);
+        let place = "thread 'a' panicked at /home/x/dep/src/lib.rs:3:5:";
+        let place = place.replace("/home", if cfg!(windows) { "C:/home" } else { "/home" });
+        assert_eq!(failed_test(&["---- a stdout ----".into(), place]), None);
+        assert!(cut(&"é".repeat(5000)).chars().count() < 420);
     }
 }

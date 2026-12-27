@@ -13,6 +13,7 @@ mod init;
 mod json;
 mod lex;
 mod record;
+mod runner;
 mod scan;
 
 use std::path::{Path, PathBuf};

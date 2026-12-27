@@ -249,3 +249,178 @@ fn a_build_folder_with_another_name_is_not_the_project() {
     std::fs::remove_dir_all(p.0.join(".git")).unwrap();
     expect(p.run(&["audit"]), 0, &["not a git repository"]);
 }
+
+// ---- what ran: tests ----
+
+const QUITS: &str = "\
+#[test]
+fn a() {
+    std::process::exit(0);
+}
+
+#[test]
+fn b() {
+    assert_eq!(1, 2);
+}
+";
+
+#[test]
+fn a_test_that_ends_the_program_is_not_a_pass() {
+    let p = Project::new("exit");
+    p.write("tests/quits.rs", QUITS);
+    let why = [
+        "1 passed, but tests/quits.rs ended before",
+        "process::exit",
+        "verdict: FAIL",
+    ];
+    expect(p.run(&["check"]), 1, &why);
+}
+
+#[test]
+fn a_process_that_a_test_leaves_behind_is_not_a_hanging_test() {
+    let p = Project::new("server");
+    let server = "\
+#[test]
+fn starts_a_server() {
+    let me = std::env::current_exe().expect(\"a path\");
+    let args = [\"server\", \"--exact\", \"--ignored\", \"--nocapture\"];
+    let mut server = std::process::Command::new(me);
+    // It keeps the pipes open, and prints `running 1 test` some time later.
+    let child = server.args(args).spawn();
+    assert!(child.is_ok());
+}
+
+#[test]
+#[ignore = \"not a test: the server\"]
+fn server() {
+    std::thread::sleep(std::time::Duration::from_secs(12));
+}
+";
+    p.write("tests/server.rs", server);
+    let passed = ["2 passed, 1 ignored", "verdict: PASS"];
+    expect(p.run(&["check", "--timeout", "5"]), 0, &passed);
+}
+
+#[test]
+fn a_crash_is_shown_also_behind_many_good_tests() {
+    let p = Project::new("crash");
+    let good: Vec<String> = (0..40)
+        .map(|n| format!("#[test]\nfn good{n}() {{}}\n"))
+        .collect();
+    p.write("tests/z_good.rs", &good.join("\n"));
+    p.write(
+        "tests/deep.rs",
+        "#[test]\nfn falls() {\n    std::process::abort();\n}\n",
+    );
+    let (code, text) = p.run(&["check"]);
+    assert_eq!(code, 1, "{text}");
+    has(
+        &text,
+        &[
+            "41 passed, but not everything ran well: `cargo test --test deep`",
+            "process didn't exit successfully",
+        ],
+    );
+    assert!(!text.contains("good7"), "{text}");
+}
+
+#[test]
+fn the_reason_of_a_failed_test_is_short_and_there() {
+    let p = Project::new("noise");
+    let noisy = "\
+#[test]
+fn noisy() {
+    for n in 0..50 {
+        println!(\"step {n}\");
+    }
+    assert_eq!(vec![0u8; 20_000], vec![1u8; 20_000]);
+}
+";
+    p.write("tests/noisy.rs", noisy);
+    let (code, text) = p.run(&["check", "--github"]);
+    assert_eq!(code, 1, "{text}");
+    has(
+        &text,
+        &[
+            "assertion `left == right` failed",
+            "::error file=tests/noisy.rs,line=6,title=rustsure%3A test noisy failed",
+        ],
+    );
+    assert!(text.len() < 8_000, "{} bytes", text.len());
+}
+
+#[test]
+fn a_test_program_without_a_count_is_a_test() {
+    let p = Project::new("harness");
+    p.write("src/lib.rs", LIB.split("\n#[cfg(test)]").next().unwrap());
+    p.add("Cargo.toml", "[[test]]\nname = \"own\"\nharness = false\n");
+    // Dots for longer than the time limit, and never the end of a line.
+    let own = "\
+use std::io::Write;
+
+fn main() {
+    for _ in 0..12 {
+        print!(\".\");
+        std::io::stdout().flush().expect(\"a terminal\");
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    assert_eq!(demo::half(4), Some(2));
+}
+";
+    p.write("tests/own.rs", own);
+    p.commit();
+    let run = || p.run(&["check", "--timeout", "4"]);
+    expect(run(), 0, &["1 program without a count", "verdict: PASS"]);
+    p.write("tests/own.rs", &own.replace("Some(2)", "Some(3)"));
+    expect(
+        run(),
+        1,
+        &["`cargo test --test own`", "Some(3)", "verdict: FAIL"],
+    );
+}
+
+#[test]
+fn a_hanging_test_is_named_and_leaves_nothing_behind() {
+    let p = Project::new("hangs");
+    let hangs = "\
+#[test]
+fn fast() {}
+
+#[test]
+fn stuck() {
+    let me = std::env::current_exe().expect(\"a path\");
+    let args = [\"child\", \"--exact\", \"--ignored\"];
+    let out = std::process::Command::new(me).args(args).output();
+    assert!(out.is_ok());
+}
+
+#[test]
+#[ignore = \"not a test: what the other one starts\"]
+fn child() {
+    std::thread::sleep(std::time::Duration::from_secs(12));
+    std::fs::write(\"survived\", \"\").expect(\"a disk\");
+}
+";
+    p.write("tests/hangs.rs", hangs);
+    let mut command = p.command(&["check", "--timeout", "4"]);
+    // One at a time, so there is no line about a test that runs for long.
+    let out = command.env("RUST_TEST_THREADS", "1").output().unwrap();
+    let why = ["no output for 4 s", "Still running: stuck", "verdict: FAIL"];
+    expect(read(out), 1, &why);
+    std::thread::sleep(std::time::Duration::from_secs(11));
+    assert!(!p.0.join("survived").exists());
+}
+
+#[test]
+fn tests_for_another_system_are_unproven() {
+    let p = Project::new("wasm");
+    // Any program that is not for this computer will do, so take one that is no program.
+    p.write(
+        ".cargo/config.toml",
+        "[target.'cfg(all())']\nrunner = \"not-installed-anywhere\"\n",
+    );
+    p.write("src/lib.rs", LIB);
+    p.commit();
+    let why = ["cannot run here", "-- --target ", "verdict: UNPROVEN"];
+    expect(p.run(&["check"]), 2, &why);
+}
