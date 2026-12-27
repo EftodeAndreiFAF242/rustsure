@@ -75,7 +75,7 @@ The agent then looks up crate APIs instead of guessing them, and runs the check 
 
 > Use rustsure to check my last 10 commits. Explain each finding in plain words, I don't read Rust well.
 
-Small models gain the most. In one run for each task, `gpt-oss:20b` on a laptop passed 6 of 43 hidden tests alone, 11 when told to check twice, and 31 led by `rustsure drive`, at 37 minutes a task instead of 4. No run was perfect. `claude-opus-5-6` passed all 43 with and without the skill. [All models](docs/skill.md#does-it-help)
+Small models gain the most. In one run for each task, `gpt-oss:20b` on a laptop passed 6 of 43 hidden tests alone, 11 when told to check twice, and 31 led by `rustsure drive`, at 37 minutes a task instead of 4. No run was perfect. `claude-opus-5-6` passed all 43 with and without the skill. [All models](docs/using-the-skill.md#does-it-help)
 
 ## In CI
 
