@@ -79,8 +79,9 @@ def guard(event, args):
     elif event.startswith(HARMFUL):
         if event.startswith("socket.") and "socketpair" in places(lambda frame: frame.f_code.co_name[-10:]):
             return  # asyncio talks to itself this way on Windows
-        if event != "sqlite3.connect" or args[0] != ":memory:":
-            refuse(event)
+        if event == "sqlite3.connect/handle" or event == "sqlite3.connect" and args[0] == ":memory:":
+            return
+        refuse(event)
 
 
 def refuse(what):
@@ -333,7 +334,7 @@ def more():
                     if shown(changed) + shown(kwargs) not in seen:
                         seen.add(shown(changed) + shown(kwargs))
                         kind = (number, place, type(value).__name__)
-                        changes[kinds[kind], *kind] = (function, changed, kwargs)
+                        changes[(kinds[kind], *kind)] = (function, changed, kwargs)
                         kinds[kind] += 1
         wanted = [changes[key] for key in sorted(changes)[:20]]
         decimal = [place for place, all in enumerate(places) if any(isinstance(one, float) for one in all)][:2]
@@ -407,7 +408,7 @@ def package(name):
 
 
 sys.meta_path.append(Beside)
-if os.environ.get("RUSTSURE_ORIGINAL") != "yes" and hasattr(sys, "addaudithook"):
+if os.environ.get("RUSTSURE_ORIGINAL") != "yes":
     sys.addaudithook(guard)
 
 if __name__ == "__main__":

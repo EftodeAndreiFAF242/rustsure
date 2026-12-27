@@ -277,21 +277,24 @@ fn typescript_loads_the_way_it_is_written() {
         ("legacy/types.ts", "export interface Line { price: number; qty?: number }\nexport enum Tone { Warm = \"warm\", Cold = \"cold\" }\n"),
         ("legacy/lib/index.ts", "export const half = (x: number) => x / 2;\n"),
         ("legacy/lib/round.ts", "export const round = (x: number) => Math.round(x);\n"),
+        ("legacy/vat.json", "{ \"vat\": 2 }"),
         ("legacy/old.js", "module.exports.pad = (n) => String(n).padStart(3, '0');\n"),
         (
             "legacy/main.ts",
-            "import { Line, Tone } from './types';\nimport { half } from './lib';\nimport { round } from '@lib/round.js';\nimport { pad } from './old';\n\
+            "import { Line, Tone } from './types';\nimport { half } from './lib';\nimport { round } from '@lib/round.js';\nimport { pad } from './old';\nimport rates from './vat.json';\n\
+             class Tax { constructor(private readonly n: number) {} net() { return this.n * rates.vat + require('./vat.json').vat; } }\n\
+             export const tax = (n: number) => new Tax(n).net() + (__dirname.endsWith('legacy') ? 0 : 1);\n\
              export const cost = (line: Line): number => round(half(line.price * (line.qty ?? 1)));\n\
              export const tone = (n: number): Tone => (n > 9 ? Tone.Warm : Tone.Cold);\nexport default async function code(n: number) { return pad(n); }\n",
         ),
     ]);
-    let calls = "import code, { cost, tone } from '../../legacy/main';\nimport { show } from './recorder.ts';\n\
-                 show('cost', cost, { price: 5, qty: 1 });\nshow('cost', cost, { price: -5 });\nshow('tone', tone, 3);\nshow('tone', tone, 30);\nshow('code', code, 7);\n";
+    let calls = "import code, { cost, tax, tone } from '../../legacy/main';\nimport { show } from './recorder.ts';\n\
+                 show('cost', cost, { price: 5, qty: 1 });\nshow('cost', cost, { price: -5 });\nshow('tone', tone, 3);\nshow('tone', tone, 30);\nshow('code', code, 7);\nshow('tax', tax, 3);\n";
     let port = "#[derive(Debug, PartialEq)] pub struct Line { pub price: f64, pub qty: Option<f64> }\n#[derive(Debug, PartialEq)] pub enum Tone { Warm, Cold }\n\
                 pub fn cost(l: &Line) -> f64 { (l.price * l.qty.unwrap_or(1.0) / 2.0).round() }\n\
                 pub fn tone(n: i64) -> Tone { if n > 9 { Tone::Warm } else { Tone::Cold } }\npub fn code(n: i64) -> String { format!(\"{n:0>3}\") }\n";
     let out = p.script(calls, port);
-    has(&out, &["code(7) => '007'"]);
+    has(&out, &["code(7) => '007'", "tax(3) => 8"]);
     let (passes, out) = p.compare();
     assert!(!passes, "{out}");
     has(

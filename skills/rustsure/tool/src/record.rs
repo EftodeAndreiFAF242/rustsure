@@ -51,8 +51,9 @@ const LANGUAGES: [Language; 2] = [
             &[".venv/bin/python", "venv/bin/python", "python3", "python"]
         },
         options: &[],
-        trial: &["-c", "import dataclasses, json"],
-        needs: "`python`, version 3.7 or newer",
+        // The recorder uses it to stop the original before it changes something.
+        trial: &["-c", "import sys; sys.addaudithook"],
+        needs: "`python`, version 3.8 or newer",
         template: include_str!("original/original.py"),
         recorder: ("recorder.py", include_str!("original/recorder.py")),
     },
@@ -61,10 +62,11 @@ const LANGUAGES: [Language; 2] = [
         files: &["ts", "mts", "cts", "js", "mjs", "cjs"],
         script: "target/rustsure/original.ts",
         programs: &["node"],
-        // Node 22.6 needs it, and newer versions accept it.
+        // Node 22 needs it, and newer versions accept it.
         options: &["--experimental-strip-types", "--no-warnings"],
-        trial: &["-e", "0"],
-        needs: "`node`, version 22.6 or newer",
+        // Without it, an older Node leaves out an `enum`, and finds only `./price.ts`, not `./price`.
+        trial: &["-e", "require('module').registerHooks.name"],
+        needs: "`node`, version 22.15, 23.5 or newer",
         template: include_str!("original/original.ts"),
         recorder: ("recorder.ts", include_str!("original/recorder.ts")),
     },
@@ -454,6 +456,7 @@ fn answers(
     Ok(match status {
         None => {
             println!("note: `{running}` did not end, so the calls after it are missing");
+            println!("      `once(...)` in place of `show(...)` does not try similar input.");
             Ok(text)
         }
         Some(status) if status.code() == Some(REFUSED) => return Err(harmful(&running)),

@@ -350,13 +350,24 @@ const isModule = (code: string) => /^\s*(import\b\s*["'{*\w]|export\b\s*[{*\w])/
 /** Takes the types away. Node does it too, but not for an enum, and not for `import` in a package of the older kind. */
 function load(url: string, context: any, next: any) {
   const name = url.startsWith("file:") ? fileURLToPath(url) : "";
+  // `import data from "./data.json"` is right in TypeScript, but Node wants more words.
+  if (name.endsWith(".json") && context.conditions?.includes("import") && context.importAttributes?.type !== "json") {
+    return { format: "module", source: `export default ${readFileSync(name, "utf8").replace(/^\uFEFF/, "")}`, shortCircuit: true };
+  }
   if (!/\.[mc]?[jt]s$/.test(name) || name.startsWith(FOLDER) || name.includes("node_modules")) return next(url, context);
   const code = readFileSync(name, "utf8");
   const typed = name.endsWith("ts");
   const isNew = !/\.c[jt]s$/.test(name) && (/\.m[jt]s$/.test(name) || isModule(code));
   if (!typed && !isNew) return next(url, context);
   const source = typed ? withoutTypes(code) + (isNew ? typeNames(code) : "") : code;
-  return { format: isNew ? "module" : "commonjs", source, shortCircuit: true };
+  return { format: isNew ? "module" : "commonjs", source: isNew ? olderNames(source) + source : source, shortCircuit: true };
+}
+
+/** What a file with `import` had too when it was compiled to the older kind of module. */
+function olderNames(code: string): string {
+  const missing = (name: string) => new RegExp(`(?<![\\w$.])${name}\\b`).test(bare(code)) && !new RegExp(`\\b(const|let|var|function)\\s+${name}\\b`).test(code);
+  const values = { require: "process.getBuiltinModule('module').createRequire(import.meta.url)", __dirname: "import.meta.dirname", __filename: "import.meta.filename" };
+  return Object.entries(values).filter(([name]) => missing(name)).map(([name, value]) => `const ${name} = ${value}; `).join("");
 }
 
 function withoutTypes(code: string): string {
@@ -365,8 +376,91 @@ function withoutTypes(code: string): string {
     return strip(code, { mode: "strip" }); // keeps the line numbers
   } catch (error: any) {
     if (error.code !== "ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX") throw error;
-    return strip(code, { mode: "transform" });
+    try {
+      return strip(code, { mode: "transform" });
+    } catch (second: any) {
+      if (second.code !== "ERR_INVALID_ARG_VALUE") throw second;
+      return strip(writtenOut(code), { mode: "strip" }); // Node 26 has no "transform" any more
+    }
   }
+}
+
+const TEXTS = /\/\/.*|\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`/g;
+const blank = (part: string) => part.replace(/[^\n]/g, " ");
+/** The code with spaces in place of texts and comments, so that a bracket in them does not count. */
+const bare = (code: string) => code.replace(TEXTS, blank);
+
+/** The place after the bracket that closes the one at `start`. */
+function closed(shape: string, start: number): number {
+  for (let i = start, depth = 0; i < shape.length; i++) {
+    if ("([{".includes(shape[i])) depth++;
+    if (")]}".includes(shape[i]) && --depth === 0) return i + 1;
+  }
+  return shape.length;
+}
+
+/** Cuts a list at the commas that are not inside of brackets. */
+function parts(list: string): string[] {
+  const code = list.replace(TEXTS, (part) => (part.startsWith("/") ? blank(part) : part)); // no comments
+  const shape = bare(code);
+  const found: string[] = [];
+  for (let start = 0, i = 0; i <= code.length; i++) {
+    if (i < code.length && "([{".includes(shape[i])) i = closed(shape, i) - 1;
+    else if (i === code.length || shape[i] === ",") {
+      found.push(code.slice(start, i));
+      start = i + 1;
+    }
+  }
+  return found.filter((part) => part.trim() !== "");
+}
+
+/** Writes `enum` and `constructor(private x: number)` as JavaScript. The lines keep their numbers. */
+function writtenOut(code: string): string {
+  const shape = bare(code);
+  let out = "";
+  let last = 0;
+  const upTo = (place: number) => {
+    out += code.slice(last, place);
+    last = place;
+  };
+  for (const found of shape.matchAll(/\b(?:const\s+)?enum\s+(\w+)\s*(?=\{)|\bconstructor\s*(?=\()/g)) {
+    const open = found.index + found[0].length;
+    const close = closed(shape, open);
+    const list = parts(code.slice(open + 1, close - 1));
+    upTo(found.index);
+    last = close;
+    const lines = (part: string) => part.split("\n").length;
+    const put = (part: string) => void (out += part + "\n".repeat(lines(code.slice(found.index, close)) - lines(part)));
+    if (found[1]) {
+      put(enumeration(found[1], list));
+      continue;
+    }
+    const field = /^(\s*)(?:(?:public|private|protected|readonly|override)\s+)+(\w+)/;
+    const names = list.map((part) => field.exec(part)?.[2]).filter(Boolean);
+    put(`constructor(${list.map((part) => part.replace(field, "$1$2")).join(",")})`);
+    const body = /^\s*\{/.exec(shape.slice(close));
+    if (!body || names.length === 0) continue;
+    upTo(close + body[0].length);
+    const above = /^\s*super\s*(?=\()/.exec(shape.slice(last));
+    if (above) upTo(closed(shape, last + above[0].length));
+    out += (above ? ";" : "") + names.map((name) => ` this.${name} = ${name};`).join("");
+  }
+  return (out + code.slice(last)).replace(/^(\s*)import\s+(\w+)\s*=\s*require\b/gm, "$1const $2 = require");
+}
+
+function enumeration(name: string, list: string[]): string {
+  const known: string[] = [];
+  const lines = list.map((part) => {
+    const [, space, key, value] = /^(\s*)([\w$]+|"[^"]*"|'[^']*')\s*(?:=([\s\S]*))?$/.exec(part.trimEnd()) ?? [];
+    if (key === undefined) throw new SyntaxError(`enum ${name} is too difficult for this version of Node`);
+    const before = known.at(-1);
+    known.push(key.replace(/^["']|["']$/g, ""));
+    // `ReadWrite = Read | Write` means the names from above.
+    const own = value?.replace(/"[^"]*"|'[^']*'|(?<![\w$.])[A-Za-z_$][\w$]*/g, (word) => (known.includes(word) ? `${name}.${word}` : word));
+    return `${space}_add(${JSON.stringify(known.at(-1))}, ${own ?? (before === undefined ? "0" : `${name}[${JSON.stringify(before)}] + 1`)});`;
+  });
+  const add = `(key, value) => { ${name}[key] = value; if (typeof value === "number") ${name}[value] = key; }`;
+  return `var ${name} = (() => { const ${name} = {}, _add = ${add};${lines.join("")} return ${name}; })();`;
 }
 
 /** `import { Line } from "./types"` fails without `type`, because a type is gone at run time. So its name stays. */
@@ -391,7 +485,7 @@ if (process.argv[1]?.endsWith("recorder.ts")) {
   // An error in something that runs on by itself is not the answer to any call.
   for (const event of ["uncaughtException", "unhandledRejection"]) process.on(event, (error) => void console.error("later:", error));
   if (process.env.RUSTSURE_ORIGINAL !== "yes") guard();
-  if ("registerHooks" in module && "stripTypeScriptTypes" in module) (module as any).registerHooks({ resolve, load });
+  (module as any).registerHooks({ resolve, load });
   Object.assign(globalThis, { once, show });
   import("./original.ts").then(finish).then(
     () => end(0),
