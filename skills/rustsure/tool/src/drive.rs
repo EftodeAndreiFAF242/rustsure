@@ -8,7 +8,7 @@ use crate::audit::counted;
 use crate::best::{self, files, Best, Content, Files, Quality};
 use crate::check::{self, Options};
 use crate::{git, init, record, scan};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::ffi::OsStr;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -49,8 +49,8 @@ pub fn run(root: &Path, plan: &Plan, options: &Options) -> Result<ExitCode, Stri
         tell_about_open_work(root, project.base, &all)?;
     }
     let known = work::functions_of(&before);
-    let mut seen_tests = project.work(&known)?.tests();
-    let old_tests = seen_tests.clone();
+    let old = project.work(&known)?;
+    let mut seen_tests = old.tests();
     let (code, report) = project.quiet_check()?;
     if code == 1 {
         println!("note: the check fails already, before the agent has done anything. It will have to repair this too:");
@@ -148,10 +148,7 @@ pub fn run(root: &Path, plan: &Plan, options: &Options) -> Result<ExitCode, Stri
             } else if !reviewed {
                 reviewed = true;
                 step = "review";
-                let gone = seen_tests
-                    .difference(&work.tests())
-                    .cloned()
-                    .collect::<Vec<_>>();
+                let gone = what_is_gone(&old, &seen_tests, work);
                 prompt = review_prompt(task, work, &gone, &advice, &facts);
             } else {
                 finished = code == 0 && !nothing;
@@ -177,7 +174,7 @@ pub fn run(root: &Path, plan: &Plan, options: &Options) -> Result<ExitCode, Stri
     let mut code = if finished { 0 } else { project.check()?.0 };
     if let Ok(work) = project.work(&known) {
         let tests = work.tests();
-        let new_tests = tests.difference(&old_tests).count();
+        let new_tests = tests.difference(&old.tests()).count();
         summary(&project.look()?, new_tests);
         if code == 0 && work.nothing_is_tested() && !options.allow_no_tests {
             println!(
@@ -558,7 +555,26 @@ fn test_prompt(task: &str, work: &Work, facts: &str) -> String {
     )
 }
 
-fn review_prompt(task: &str, work: &Work, gone: &[String], advice: &str, facts: &str) -> String {
+/// A model that writes a whole file new forgets some of the old one. The check cannot tell
+/// that from a change on purpose, so the reviewer has to.
+fn what_is_gone(old: &Work, seen_tests: &BTreeSet<String>, now: &Work) -> String {
+    let names = |before: &BTreeSet<String>, now: &BTreeSet<String>| {
+        let gone: Vec<String> = before.difference(now).cloned().collect();
+        gone.join("`, `")
+    };
+    let mut text = String::new();
+    let functions = names(&old.functions(), &now.functions());
+    if !functions.is_empty() {
+        text += &format!("These functions were there before the work began, and are gone: `{functions}`. If the task does not ask for that, bring them back.\n\n");
+    }
+    let tests = names(seen_tests, &now.tests());
+    if !tests.is_empty() {
+        text += &format!("These tests were there before, and are gone: `{tests}`. If one was deleted because it failed, write it again and correct the code.\n\n");
+    }
+    text
+}
+
+fn review_prompt(task: &str, work: &Work, gone: &str, advice: &str, facts: &str) -> String {
     let code = work.code(false);
     let code = if code.is_empty() {
         "No Rust function was changed or added so far. Is that right for this task?\n\n".into()
@@ -570,15 +586,12 @@ fn review_prompt(task: &str, work: &Work, gone: &[String], advice: &str, facts: 
         let missing = work.untested();
         open += &format!("No test reaches these functions. Write one for each:\n{missing}\n");
     }
-    if !gone.is_empty() {
-        let gone = gone.join("`, `");
-        open += &format!("These tests were there before, and are gone: `{gone}`. If one was deleted because it failed, write it again and correct the code.\n\n");
-    }
+    open += gone;
     let list = if advice.is_empty() {
         String::new()
     } else {
         format!(
-            "2. The usual mistakes. Then go through this list, one point at a time. For each point find the lines it is about, \
+            "3. The usual mistakes. Then go through this list, one point at a time. For each point find the lines it is about, \
              and decide: is this mistake in the code? If it is, fix it and add a test that would have found it.\n{advice}\n"
         )
     };
@@ -590,6 +603,8 @@ fn review_prompt(task: &str, work: &Work, gone: &[String], advice: &str, facts: 
          1. The task. Go through it one sentence at a time. For everything that it asks for \
          (names, types, results, exact texts, order, limits, errors) find the line that does it, and a test that proves it. \
          If the code does something else, or nothing, correct it. If only the test is missing, write it.\n\n\
+         2. The old code. What the task does not mention has to work as before: every function, every result, and every error. \
+         If that is not so, correct it.\n\n\
          {list}\
          Answer with one short line for each sentence and each point: where it is in the code, and `right` or `corrected`. \
          If everything is right, change nothing. If you changed something, run `cargo test` before you finish.\n{facts}"

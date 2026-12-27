@@ -165,6 +165,7 @@ fn act(action: &str) {
     let here = Path::new(".");
     match action {
         "good" => add("src/lib.rs", DOUBLE),
+        "only-good" => std::fs::write("src/lib.rs", LIB.to_string() + DOUBLE).unwrap(),
         "wrong" => add("src/lib.rs", &DOUBLE.replace("), 4", "), 5")),
         "broken" => add("src/lib.rs", "\npub fn broken() -> i64 {\n    \"x\"\n}\n"),
         "crash" => std::process::exit(1),
@@ -329,6 +330,21 @@ fn a_deleted_manifest_comes_back() {
     let (_, out) = p.drive("wrong delete-manifest", &["--rounds", "3"]);
     has(&out, &["the better state from before is back", "1 failed"]);
     assert_eq!(p.read("Cargo.toml"), manifest);
+}
+
+/// The usual accident when a small model writes a whole file new.
+#[test]
+fn a_function_that_disappeared_is_named_in_the_review() {
+    let p = Project::new();
+    let old = "\npub fn third(n: u32) -> u32 {\n    n / 3\n}\n";
+    p.write("src/lib.rs", &format!("{LIB}{old}"));
+    p.commit();
+    let (code, out) = p.drive("only-good nothing", &[]);
+    assert_eq!(code, 0, "{out}");
+    has(
+        &p.prompt(2),
+        &["are gone: `third`", "has to work as before"],
+    );
 }
 
 /// The task with everything that a shell would touch.

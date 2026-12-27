@@ -304,6 +304,12 @@ impl Work {
         tests
     }
 
+    /// The names of all functions outside of tests.
+    pub fn functions(&self) -> BTreeSet<String> {
+        let all = self.files.iter().flat_map(|file| &file.functions);
+        all.filter(|f| !f.is_test).map(|f| f.name.clone()).collect()
+    }
+
     pub fn programs(&self) -> &[String] {
         &self.programs
     }
