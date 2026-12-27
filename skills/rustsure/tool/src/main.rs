@@ -30,8 +30,8 @@ rustsure: look up real APIs, run the checks, catch the shortcuts
   rustsure check [options]          fmt + clippy + audit + tests, in one digest
   rustsure audit [options]          only the shortcut audit (instant)
   rustsure init                     write the steps into AGENTS.md, for models that do not open skills
-  rustsure original                 for a port: turn the real answers of the Python or TypeScript
-                                    program into Rust tests
+  rustsure original                 for a port: turn the real answers of the Python, JavaScript
+                                    or TypeScript program into Rust tests
   rustsure drive <task> -- <agent>  lead any agent through write, check, fix and review
                                     (<task> is text or a file; <agent> is its command,
                                     which gets the prompt on stdin or in place of {})
@@ -80,12 +80,13 @@ fn main() -> ExitCode {
     }
 }
 
-/// `rustsure check | head -1` closes the output early. That is no crash of this program.
+/// `rustsure check | head -1` closes the output early. That is no crash of this program,
+/// but it is no verdict either, so the exit code is never 0.
 fn quiet_when_nobody_reads() {
     let usual = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |panic| {
         let text = panic.payload().downcast_ref::<String>();
-        if text.is_some_and(|text| text.starts_with("failed printing to stdout")) {
+        if text.is_some_and(|text| text.starts_with("failed printing to std")) {
             std::process::exit(3);
         }
         usual(panic);
