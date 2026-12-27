@@ -106,8 +106,7 @@ pub fn run(root: &Path, plan: &Plan, options: &Options) -> Result<ExitCode, Stri
         }
         check::fix(root, &own)?;
 
-        let (mut code, mut report) = check(root, base.as_deref(), options)?;
-        print!("{report}");
+        let (mut code, mut report) = check(root, base.as_deref(), options, tidy)?;
 
         // One round may break something, for example in the middle of a larger change.
         // If the next one, or the end, does not repair it, the best state comes back.
@@ -160,8 +159,7 @@ pub fn run(root: &Path, plan: &Plan, options: &Options) -> Result<ExitCode, Stri
         "\n=== rustsure drive: stopped after {}",
         counted(round.min(plan.rounds) as usize, "round")
     );
-    let (code, report) = check(root, base.as_deref(), options)?;
-    print!("{report}");
+    let (code, _) = check(root, base.as_deref(), options, tidy)?;
     Ok(ExitCode::from(code))
 }
 
@@ -484,29 +482,54 @@ pub fn program(name: &str) -> PathBuf {
     }
 }
 
-/// Runs the check. A server that the agent has started and forgotten blocks it on Windows,
-/// because its file cannot be replaced. No agent finds that out from the message.
-fn check(root: &Path, base: Option<&str>, options: &Options) -> Result<(u8, String), String> {
-    let result = run_check(root, base, options)?;
-    let Some(running) = blocked_by(&result.1).filter(|_| cfg!(windows)) else {
-        return Ok(result);
-    };
-    println!(
-        "note: {running} was still running, so it could not be built again. It is stopped now"
-    );
-    let full = std::fs::canonicalize(running).unwrap_or_default();
+/// Runs the check and prints its report. `tidy`: the project was formatted at the start.
+fn check(
+    root: &Path,
+    base: Option<&str>,
+    options: &Options,
+    tidy: bool,
+) -> Result<(u8, String), String> {
+    let (mut code, mut report) = run_check(root, base, options)?;
+    if let Some(running) = blocked_by(&report).filter(|_| cfg!(windows)) {
+        println!(
+            "note: {running} was still running, so it could not be built again. It is stopped now"
+        );
+        stop(running)?;
+        (code, report) = run_check(root, base, options)?;
+    }
+    if !tidy {
+        // The agent cannot repair that without a change in every old file.
+        report = report.replace(
+            "  FAIL  fmt     run `cargo fmt --all`\n",
+            "  skip  fmt     this project was not formatted before\n",
+        );
+        if code == 1 && !report.lines().any(|line| line.starts_with("  FAIL  ")) {
+            let ran = !report.lines().any(|line| line.starts_with("  none  test"));
+            code = if ran || options.allow_no_tests { 0 } else { 2 };
+            let verdict = if code == 0 { "PASS" } else { "UNPROVEN" };
+            report = report.replace("verdict: FAIL", &format!("verdict: {verdict}"));
+        }
+    }
+    print!("{report}");
+    Ok((code, report))
+}
+
+/// A server that the agent has started and forgotten blocks the build on Windows, because
+/// its file cannot be replaced. No agent finds that out from the message of cargo.
+fn stop(program: &str) -> Result<(), String> {
+    let full = std::fs::canonicalize(program).unwrap_or_default();
     let stop = "Get-Process | Where-Object { $_.Path -and ($_.Path -eq $env:STOP -or $_.Path -eq $env:STOP_FULL) } | Stop-Process -Force";
-    Command::new("powershell")
+    let done = Command::new("powershell")
         .args(["-NoProfile", "-Command", stop])
-        .env("STOP", running)
+        .env("STOP", program)
         .env(
             "STOP_FULL",
             full.to_string_lossy().trim_start_matches(r"\\?\"),
         )
         .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("could not stop {running}: {e}"))?;
-    run_check(root, base, options)
+        .output();
+    done.map(|_| ())
+        .map_err(|e| format!("could not stop {program}: {e}"))
 }
 
 /// "error: failed to remove file `C:\x\target\debug\x.exe`", and then "Access is denied".

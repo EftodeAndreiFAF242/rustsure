@@ -439,3 +439,25 @@ fn a_program_that_still_runs_does_not_block_the_check() {
     assert_eq!(code, 0, "{out}");
     assert_eq!(out.contains("was still running"), cfg!(windows), "{out}");
 }
+
+/// Formatting all of it would bury the change, and nobody asked for that.
+#[test]
+fn a_project_that_was_never_formatted_can_pass() {
+    let p = Project::new();
+    let old = "pub fn old( a:u8 )->u8{ a }\n";
+    p.write("src/lib.rs", &format!("{LIB}\n{old}"));
+    p.commit();
+    let (code, out) = p.drive("good nothing", &[]);
+    assert_eq!(code, 0, "{out}");
+    has(
+        &out,
+        &[
+            "skip  fmt     this project was not formatted before",
+            "finished",
+        ],
+    );
+    assert!(p.read("src/lib.rs").contains(old));
+    // What is really wrong is still a reason to go on.
+    let (code, out) = p.drive("broken", &["--rounds", "1"]);
+    assert_eq!(code, 1, "{out}");
+}
