@@ -216,7 +216,10 @@ fn scan_names_a_javascript_program_and_not_the_page_next_to_it() {
         "{ \"dependencies\": { \"react\": \"^19.0.0\" } }",
     );
     p.write("ui/src/price.js", "export const price = (n) => n * 2;\n");
-    assert!(!is_port());
+    p.write("tests/data/case.ts", "export const a = 1;\n");
+    p.write("tests/test_all.py", "assert True\n");
+    let (_, text) = p.run(&["scan"]);
+    assert!(!text.contains("if you port"), "{text}");
     p.write("legacy/price.mjs", "export const price = (n) => n * 2;\n");
     assert!(is_port());
 }

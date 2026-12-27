@@ -82,9 +82,6 @@ impl Found {
     }
 
     fn file(&mut self, root: &Path, path: &Path) {
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
-        // Settings of a tool, like `vite.config.ts`, are not a program to port.
-        let settings = name.contains(".config.") || name.ends_with(".d.ts");
         match path.extension().and_then(|e| e.to_str()) {
             Some("rs") => {
                 let source = std::fs::read_to_string(path).unwrap_or_default();
@@ -98,13 +95,13 @@ impl Found {
                 }
             }
             // The same files that `rustsure original` can call.
-            Some("py" | "pyw") => {
+            Some("py" | "pyw") if !is_aside(root, path) => {
                 self.ports.insert("port-from-python.md", "Python");
             }
-            Some("ts" | "mts" | "cts") if !settings => {
+            Some("ts" | "mts" | "cts") if !is_aside(root, path) => {
                 self.ports.insert("port-from-typescript.md", "TypeScript");
             }
-            Some("js" | "mjs" | "cjs") if !settings => {
+            Some("js" | "mjs" | "cjs") if !is_aside(root, path) => {
                 let guide = "port-from-typescript.md";
                 if !self.ports.contains_key(guide) && is_program(root, path) {
                     self.ports.insert(guide, "JavaScript");
@@ -130,12 +127,57 @@ impl Found {
     }
 }
 
+/// Is the file in one of these folders of the project?
+fn is_below(root: &Path, path: &Path, folders: &[&str]) -> bool {
+    let folder = path.parent().unwrap_or(root);
+    let inside = folder.strip_prefix(root).unwrap_or(folder);
+    let mut parts = inside.iter();
+    parts.any(|part| folders.iter().any(|name| part == *name))
+}
+
+/// Tests, examples and settings in another language are not a program to port.
+fn is_aside(root: &Path, path: &Path) -> bool {
+    const FOLDERS: &[&str] = &[
+        "__test__",
+        "__tests__",
+        "assets",
+        "bench",
+        "benches",
+        "benchmark",
+        "benchmarks",
+        "docs",
+        "examples",
+        "fixtures",
+        "templates",
+        "test",
+        "test_files",
+        "testdata",
+        "tests",
+        "vendor",
+    ];
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    is_below(root, path, FOLDERS)
+        || [".config.", ".d.", ".min.", ".test.", ".spec."]
+            .iter()
+            .any(|part| name.contains(part))
+        || ["conftest.py", "noxfile.py", "setup.py"].contains(&&*name)
+        || name.starts_with("test_")
+}
+
 /// Is this JavaScript a program that somebody could port? In many Rust projects it is
 /// the page of a website, the output of a build or a helper of a release.
 fn is_program(root: &Path, path: &Path) -> bool {
     const FOLDERS: &[&str] = &[
-        "assets", "bench", "benches", "build", "ci", "dist", "docs", "pkg", "public", "scripts",
-        "static", "test", "tests", "vendor", "www",
+        "build",
+        "ci",
+        "dist",
+        "front-end",
+        "frontend",
+        "pkg",
+        "public",
+        "scripts",
+        "static",
+        "www",
     ];
     const PAGE: &[&str] = &[
         "document.",
@@ -143,6 +185,9 @@ fn is_program(root: &Path, path: &Path) -> bool {
         "wasm_bindgen",
         "__wbg",
         "addEventListener(",
+        // Written by napi, to load the Rust code into Node.
+        "napi",
+        "NAPI",
     ];
     // A package with one of these is made for the browser.
     const FOR_PAGES: &[&str] = &[
@@ -160,12 +205,7 @@ fn is_program(root: &Path, path: &Path) -> bool {
         "@angular/core",
         "@tauri-apps/api",
     ];
-    let folder = path.parent().unwrap_or(root);
-    let inside = folder.strip_prefix(root).unwrap_or(folder);
-    if inside
-        .iter()
-        .any(|part| FOLDERS.iter().any(|name| part == *name))
-    {
+    if is_below(root, path, FOLDERS) {
         return false;
     }
     // A file of a megabyte was written by a tool.
@@ -175,8 +215,9 @@ fn is_program(root: &Path, path: &Path) -> bool {
     if source.trim().is_empty() || PAGE.iter().any(|word| source.contains(word)) {
         return false;
     }
-    let packages = folder
+    let packages = path
         .ancestors()
+        .skip(1)
         .take_while(|above| above.starts_with(root));
     let package = packages
         .map(|above| above.join("package.json"))
@@ -225,17 +266,7 @@ pub fn run(root: &Path) -> Result<(), String> {
         "  about {} tests, {} unsafe blocks",
         found.tests, found.unsafes
     );
-    let mut tools = vec!["nextest", "miri", "deny", "audit"];
-    tools.retain(|tool| {
-        let works = |cargo: &mut Command| {
-            let out = cargo.args([tool, "--version"]).output();
-            out.is_ok_and(|o| o.status.success())
-        };
-        // Only the toolchain of the project may have it, and this is no reason to download that.
-        let own =
-            |cargo: &mut Command| works(cargo.current_dir(root).env("RUSTUP_AUTO_INSTALL", "0"));
-        works(&mut api::any_cargo()) || own(&mut Command::new("cargo"))
-    });
+    let mut tools = tools(root);
     if tools.is_empty() {
         tools.push("none");
     }
@@ -251,6 +282,30 @@ pub fn run(root: &Path) -> Result<(), String> {
         found.mistakes(place)
     );
     Ok(())
+}
+
+/// The extra programs for cargo that are installed.
+fn tools(root: &Path) -> Vec<&'static str> {
+    let has = |tool: &str| {
+        let works = |cargo: &mut Command| {
+            let out = cargo.args([tool, "--version"]).output();
+            out.is_ok_and(|o| o.status.success())
+        };
+        // Miri is a part of a toolchain, maybe only of the one of this project. That is
+        // no reason to download it.
+        let mut own = Command::new("cargo");
+        let own = own.current_dir(root).env("RUSTUP_AUTO_INSTALL", "0");
+        works(&mut api::any_cargo()) || tool == "miri" && works(own)
+    };
+    // All at once, because each of them takes a moment.
+    std::thread::scope(|scope| {
+        let all = ["nextest", "miri", "deny", "audit"];
+        let asked = all.map(|tool| (tool, scope.spawn(move || has(tool))));
+        let found = asked
+            .into_iter()
+            .filter_map(|(tool, answer)| answer.join().is_ok_and(|yes| yes).then_some(tool));
+        found.collect()
+    })
 }
 
 /// For a prompt: the common mistakes, and the other languages in the project.
