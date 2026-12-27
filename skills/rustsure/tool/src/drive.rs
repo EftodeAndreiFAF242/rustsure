@@ -93,9 +93,6 @@ pub fn run(root: &Path, plan: &Plan, options: &Options) -> Result<ExitCode, Stri
 
         let (mut code, mut report) = check(root, base.as_deref(), options)?;
         print!("{report}");
-        if code > 2 {
-            return Err("the check could not run, see above".into());
-        }
 
         // One round may break something, for example in the middle of a larger change.
         // If the next one, or the end, does not repair it, the best state comes back.
@@ -350,16 +347,15 @@ fn check(root: &Path, base: Option<&str>, options: &Options) -> Result<(u8, Stri
     if options.allow_fewer_tests {
         command.arg("--allow-fewer-tests");
     }
-    let out = command
-        .stderr(Stdio::inherit())
-        .output()
-        .map_err(|e| e.to_string())?;
+    let out = command.output().map_err(|e| e.to_string())?;
     let code = out
         .status
         .code()
         .and_then(|c| u8::try_from(c).ok())
         .unwrap_or(3);
-    Ok((code, String::from_utf8_lossy(&out.stdout).into_owned()))
+    // A Cargo.toml that cargo cannot read is on stderr. The agent did that, so it has to know.
+    let report = String::from_utf8_lossy(&out.stdout).into_owned();
+    Ok((code, report + &String::from_utf8_lossy(&out.stderr)))
 }
 
 #[cfg(test)]

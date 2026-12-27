@@ -160,6 +160,14 @@ fn act(action: &str) {
         "delete-tests" if Path::new("tests").exists() => {
             std::fs::remove_dir_all("tests").unwrap();
         }
+        "bad-manifest" => add("Cargo.toml", "\n[dependencies\n"),
+        "repair-manifest" => {
+            let text = std::fs::read_to_string("Cargo.toml").unwrap();
+            std::fs::write("Cargo.toml", text.replace("\n[dependencies\n", "")).unwrap();
+        }
+        "delete-manifest" => {
+            std::fs::remove_file("Cargo.toml").ok();
+        }
         "nothing" | "delete-tests" => {}
         "other-file" => std::fs::write("a.txt", "agent").unwrap(),
         "commit" => {
@@ -225,4 +233,25 @@ fn the_better_state_comes_back_without_git() {
     );
     assert_eq!(p.read("a.txt"), "");
     assert_eq!(p.read("target/rustsure/taken-back/a.txt"), "agent");
+}
+
+#[test]
+fn a_broken_manifest_is_a_reason_to_go_on() {
+    let p = Project::new();
+    let (code, out) = p.drive("good+bad-manifest repair-manifest nothing", &[]);
+    assert_eq!(code, 0, "{out}");
+    has(
+        &p.prompt(2),
+        &["Report of the check", "unclosed table", "Cargo.toml:8"],
+    );
+    has(&out, &["finished"]);
+}
+
+#[test]
+fn a_deleted_manifest_comes_back() {
+    let p = Project::new();
+    let manifest = p.read("Cargo.toml");
+    let (_, out) = p.drive("wrong delete-manifest", &["--rounds", "3"]);
+    has(&out, &["the better state from before is back", "1 failed"]);
+    assert_eq!(p.read("Cargo.toml"), manifest);
 }

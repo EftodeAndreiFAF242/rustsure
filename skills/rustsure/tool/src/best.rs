@@ -27,11 +27,16 @@ impl Quality {
         if code == 0 {
             return Quality::Passes;
         }
-        // "5 passed, 3 failed", or a sentence about a test that never ends.
+        // Cargo.toml is wrong or gone, so nothing could be compiled.
+        if code > 2 || stage("FAIL  build   ").is_some() {
+            return Quality::Broken { errors: usize::MAX };
+        }
+        // "5 passed, 3 failed", or a sentence about a test that never ends. A crash
+        // leaves "0 failed", but nobody knows how many tests did not run.
         let failed_tests = stage("FAIL  test    ").map_or(0, |text| {
             let mut parts = text.split(", ");
             let count = parts.find_map(|part| part.strip_suffix(" failed")?.parse().ok());
-            count.unwrap_or(usize::MAX)
+            count.filter(|n| *n > 0).unwrap_or(usize::MAX)
         });
         Quality::Compiles { failed_tests }
     }
@@ -40,7 +45,9 @@ impl Quality {
         use Quality::*;
         match (self, other) {
             // A few more errors are normal while something is being rebuilt.
-            (Broken { errors: now }, Broken { errors: then }) => now > 3 * then + 5,
+            (Broken { errors: now }, Broken { errors: then }) => {
+                now > then.saturating_mul(3).saturating_add(5)
+            }
             (Compiles { failed_tests: now }, Compiles { failed_tests: then }) => now > then,
             (Broken { .. }, _) | (Compiles { .. }, Passes) => true,
             _ => false,
@@ -168,6 +175,12 @@ mod tests {
         assert_eq!(Quality::of(1, tests), failed(3));
         let hangs = "  FAIL  test    no output for 65 s, so it was stopped. Still running: a\n";
         assert_eq!(Quality::of(1, hangs), failed(usize::MAX));
+        let crash = "  FAIL  test    3 passed, 0 failed\n";
+        assert_eq!(Quality::of(1, crash), failed(usize::MAX));
+        let nothing = Quality::Broken { errors: usize::MAX };
+        let manifest = "  FAIL  build   cargo stopped before compiling this project\n";
+        assert_eq!(Quality::of(1, manifest), nothing);
+        assert_eq!(Quality::of(3, "rustsure: error: unclosed table"), nothing);
         assert_eq!(Quality::of(0, "verdict: PASS"), Quality::Passes);
     }
 
@@ -175,6 +188,8 @@ mod tests {
     fn only_a_clear_step_back_is_worse() {
         let broken = |errors| Quality::Broken { errors };
         assert!(broken(80).is_worse_than(broken(1)) && !broken(6).is_worse_than(broken(1)));
+        assert!(broken(usize::MAX).is_worse_than(broken(1)));
+        assert!(!broken(usize::MAX).is_worse_than(broken(usize::MAX)));
         assert!(broken(1).is_worse_than(failed(9)));
         assert!(failed(3).is_worse_than(failed(2)) && !failed(2).is_worse_than(failed(2)));
         assert!(failed(0).is_worse_than(Quality::Passes));
