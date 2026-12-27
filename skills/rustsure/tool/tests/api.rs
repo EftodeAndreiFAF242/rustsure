@@ -14,7 +14,7 @@ impl Project {
         let dir = std::env::temp_dir().join(format!("rustsure api {} {n}", std::process::id()));
         let p = Project(dir);
         let start =
-            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\nexclude = [\"shapes\", \"core\"]\n";
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\nexclude = [\"shapes\", \"core\", \"extra\"]\n";
         p.write(
             "Cargo.toml",
             &format!("{start}\n[dependencies]\n{dependencies}"),
@@ -59,10 +59,14 @@ fn has(text: &str, parts: &[&str]) {
 
 /// `geo` is the crate `shapes` under another name, and takes a part from `shapes-core`.
 fn with_shapes() -> Project {
-    let p = Project::new("geo = { package = \"shapes\", path = \"shapes\" }\n");
+    let p = Project::new(
+        "geo = { package = \"shapes\", path = \"shapes\" }\nextra = { path = \"extra\", optional = true }\n",
+    );
     let package = |name: &str, more: &str| {
         format!("[package]\nname = \"{name}\"\nversion = \"0.2.0\"\nedition = \"2021\"\n{more}")
     };
+    p.write("extra/src/lib.rs", "pub fn extra() {}\n");
+    p.write("extra/Cargo.toml", &package("extra", ""));
     let more = "[features]\nsave = []\n[dependencies]\nshapes-core = { path = \"../core\" }\n";
     p.write("shapes/Cargo.toml", &package("shapes", more));
     p.write(
@@ -172,6 +176,10 @@ fn api_does_not_send_anybody_to_a_wrong_crate() {
     has(
         &p.run(&["api", "shapes_core", "Side"]).1,
         &["note: this project does not depend on", "pub enum Side"],
+    );
+    has(
+        &p.run(&["api", "extra", "extra"]).1,
+        &["`extra` is an optional dependency", "pub fn extra()"],
     );
     let (_, text) = p.run(&["api", "std", "Vec"]);
     assert!(!text.contains("cargo add"), "{text}");

@@ -197,13 +197,28 @@ pub fn run(root: &Path, krate: &str, pattern: Option<&str>) -> Result<(), String
         let found = all.iter().position(|p| p.name == krate);
         (all, found.into_iter().collect())
     } else {
-        let all = packages(&metadata(root, &[])?);
+        let meta = metadata(root, &[])?;
+        let mut all = packages(&meta);
+        // An optional dependency that no feature switches on is not in the list.
+        let real = declared(&meta, krate);
+        if real.is_some_and(|real| !all.iter().any(|p| p.name == real)) {
+            if let Ok(more) = metadata(root, &["--all-features"]) {
+                println!(
+                    "note: `{krate}` is an optional dependency, and no feature switches it on now."
+                );
+                all = packages(&more);
+            }
+        }
         let found = choose(&all, krate, version)?;
         (all, found)
     };
+    let several = found.len() > 1;
     for index in found {
         let crates = Crates::new(&all, index);
         let package = &all[index];
+        if several {
+            println!("for {}:", users(&all, index));
+        }
         println!(
             "{} {}  {}",
             package.name,
@@ -256,11 +271,7 @@ fn choose(all: &[Package], krate: &str, version: &str) -> Result<Vec<usize>, Str
         }
         return Ok(found);
     }
-    let users = |i: &usize| {
-        let users = all.iter().filter(|p| p.deps.iter().any(|(_, d)| d == i));
-        let names: Vec<&str> = users.map(|p| p.name.as_str()).take(3).collect();
-        names.join(", ")
-    };
+    let users = |i: &usize| users(all, *i);
     if direct.is_empty() && every.is_empty() {
         return Err(unknown(all, krate));
     }
@@ -278,6 +289,24 @@ fn choose(all: &[Package], krate: &str, version: &str) -> Result<Vec<usize>, Str
         );
     }
     Ok(direct.into_iter().collect())
+}
+
+/// Some of the packages that depend on this one.
+fn users(all: &[Package], index: usize) -> String {
+    let uses = |p: &&Package| p.deps.iter().any(|(_, d)| *d == index);
+    let names: Vec<&str> = all.iter().filter(uses).map(|p| p.name.as_str()).collect();
+    names[..names.len().min(3)].join(", ")
+}
+
+/// The real name of a crate that a Cargo.toml of this project names.
+fn declared<'a>(meta: &'a Json, krate: &str) -> Option<&'a str> {
+    let members = meta.get("workspace_members").list();
+    let is_member = |p: &&Json| members.iter().any(|m| m.str() == p.get("id").str());
+    let packages = meta.get("packages").list().iter().filter(is_member);
+    let mut deps = packages.flat_map(|p| p.get("dependencies").list());
+    let found =
+        deps.find(|d| same(d.get("name").str(), krate) || same(d.get("rename").str(), krate))?;
+    Some(found.get("name").str())
 }
 
 fn unknown(all: &[Package], krate: &str) -> String {
